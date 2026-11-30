@@ -5,7 +5,10 @@
  * without a line here fails the build (no previous prototype), and so does a line without a
  * function (undefined reference).
  *
- * An OpenGL 1.1 name that is not here gets a stub that logs the call (gl_core.inc). */
+ * An OpenGL 1.1 name that is not here gets a stub that logs the call (gl_core.inc).
+ *
+ * GL_GAME(feature, return type, name, parameters) is an entry point only some games get (game.c):
+ * glmt_get_proc_address has it for a program whose game has the feature, and NULL for every other. */
 
 /* state.c */
 GL_IMPL(void, glEnable, (GLenum cap))
@@ -34,6 +37,12 @@ GL_IMPL(void, glClipPlane, (GLenum plane, const GLdouble *equation))
 GL_IMPL(void, glLineWidth, (GLfloat width))
 GL_IMPL(void, glPointSize, (GLfloat size))
 GL_IMPL(void, glHint, (GLenum target, GLenum mode))
+/* ezQuake only (Quake Live keeps the stubs it always had for these): fog is taken and not drawn
+ * (state.c) */
+GL_GAME(GLMT_FEATURE_EZQUAKE, void, glFogf, (GLenum pname, GLfloat param))
+GL_GAME(GLMT_FEATURE_EZQUAKE, void, glFogfv, (GLenum pname, const GLfloat *params))
+GL_GAME(GLMT_FEATURE_EZQUAKE, void, glFogi, (GLenum pname, GLint param))
+GL_GAME(GLMT_FEATURE_EZQUAKE, void, glFogiv, (GLenum pname, const GLint *params))
 GL_IMPL(void, glDrawBuffer, (GLenum buf))
 GL_IMPL(void, glReadBuffer, (GLenum src))
 GL_IMPL(void, glPixelStorei, (GLenum pname, GLint param))
@@ -90,6 +99,12 @@ GL_IMPL(void, glTexEnvi, (GLenum target, GLenum pname, GLint param))
 GL_IMPL(void, glTexEnvf, (GLenum target, GLenum pname, GLfloat param))
 GL_IMPL(void, glTexEnviv, (GLenum target, GLenum pname, const GLint *params))
 GL_IMPL(void, glTexEnvfv, (GLenum target, GLenum pname, const GLfloat *params))
+GL_GAME(GLMT_FEATURE_EZQUAKE, void, glGetTexEnviv, (GLenum target, GLenum pname, GLint *params))
+GL_GAME(GLMT_FEATURE_EZQUAKE, void, glGetTexEnvfv, (GLenum target, GLenum pname, GLfloat *params))
+GL_GAME(GLMT_FEATURE_EZQUAKE, void, glGetTexLevelParameteriv, (GLenum target, GLint level, GLenum pname, GLint *params))
+GL_GAME(GLMT_FEATURE_EZQUAKE, void, glGetTexLevelParameterfv, (GLenum target, GLint level, GLenum pname, GLfloat *params))
+GL_GAME(GLMT_FEATURE_EZQUAKE, void, glGetTexImage, (GLenum target, GLint level, GLenum format, GLenum type, void *pixels))
+/* (glCopyTexSubImage2D is with id Tech 4's lines below: ezQuake and id Tech 4 get it, each its own) */
 GL_IMPL(void, glActiveTexture, (GLenum texture))
 GL_IMPL(void, glActiveTextureARB, (GLenum texture))
 
@@ -171,3 +186,38 @@ GL_IMPL(void, glUnlockArraysEXT, (void))
 GL_IMPL(void, glDrawElements, (GLenum mode, GLsizei count, GLenum type, const void *indices))
 GL_IMPL(void, glDrawArrays, (GLenum mode, GLint first, GLsizei count))
 GL_IMPL(void, glReadPixels, (GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels))
+
+/* program.c: GL_ARB_vertex_program and GL_ARB_fragment_program, for id Tech 4 */
+GL_GAME(GLMT_FEATURE_ARB_PROGRAMS, void, glGenProgramsARB, (GLsizei n, GLuint *programs))
+GL_GAME(GLMT_FEATURE_ARB_PROGRAMS, void, glBindProgramARB, (GLenum target, GLuint program))
+GL_GAME(GLMT_FEATURE_ARB_PROGRAMS, void, glProgramStringARB, (GLenum target, GLenum format, GLsizei len, const void *string))
+GL_GAME(GLMT_FEATURE_ARB_PROGRAMS, void, glProgramEnvParameter4fvARB, (GLenum target, GLuint index, const GLfloat *params))
+GL_GAME(GLMT_FEATURE_ARB_PROGRAMS, void, glProgramLocalParameter4fvARB, (GLenum target, GLuint index, const GLfloat *params))
+
+/* idtech4.c: what else id Tech 4 is offered so far */
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glActiveStencilFaceEXT, (GLenum face))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glDrawRangeElementsEXT, (GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glCompressedTexImage2DARB, (GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const void *data))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glCopyTexImage2D, (GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width, GLsizei height, GLint border))
+/* One name for two games (texture.c): ezQuake's is a read-back and an upload, id Tech 4's a copy on the GPU. */
+GL_GAME(GLMT_FEATURE_IDTECH4 | GLMT_FEATURE_EZQUAKE, void, glCopyTexSubImage2D, (GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glTexGenf, (GLenum coord, GLenum pname, GLfloat param))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glTexGeni, (GLenum coord, GLenum pname, GLint param))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glTexGenfv, (GLenum coord, GLenum pname, const GLfloat *params))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glVertexAttribPointerARB, (GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glEnableVertexAttribArrayARB, (GLuint index))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glDisableVertexAttribArrayARB, (GLuint index))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glBindBufferARB, (GLenum target, GLuint buffer))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glGenBuffersARB, (GLsizei n, GLuint *buffers))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glDeleteBuffersARB, (GLsizei n, const GLuint *buffers))
+GL_GAME(GLMT_FEATURE_IDTECH4, GLboolean, glIsBufferARB, (GLuint buffer))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glBufferDataARB, (GLenum target, GLsizeiptr size, const void *data, GLenum usage))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glBufferSubDataARB, (GLenum target, GLintptr offset, GLsizeiptr size, const void *data))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glGetBufferSubDataARB, (GLenum target, GLintptr offset, GLsizeiptr size, void *data))
+GL_GAME(GLMT_FEATURE_IDTECH4, void *, glMapBufferARB, (GLenum target, GLenum access))
+GL_GAME(GLMT_FEATURE_IDTECH4, GLboolean, glUnmapBufferARB, (GLenum target))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glGetBufferParameterivARB, (GLenum target, GLenum pname, GLint *params))
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glGetBufferPointervARB, (GLenum target, GLenum pname, void **params))
+/* For Wine only: mapping a buffer for a 32-bit program, its opengl32 asks for the buffer's size by
+ * the core name, without a check (dlls/opengl32/unix_wgl.c, wow64_map_buffer). */
+GL_GAME(GLMT_FEATURE_IDTECH4, void, glGetBufferParameteriv, (GLenum target, GLenum pname, GLint *params))

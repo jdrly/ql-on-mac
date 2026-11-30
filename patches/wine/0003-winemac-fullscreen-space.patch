@@ -3,32 +3,40 @@ Subject: [PATCH] winemac.drv: BorderlessFullscreenSpace: a borderless window
  that covers the screen takes a full-screen Space of its own.
 
 Off unless HKCU\Software\Wine\[AppDefaults\<exe>\]Mac Driver has BorderlessFullscreenSpace=y, or,
-for glmt's program, WINE_GLMT_FULLSCREEN_SPACE=1 is in the environment. The driver enters the
-Space once per window, never while the displays are captured, and says on stderr what it did.
+for glmt's program, WINE_GLMT_FULLSCREEN_SPACE=1 is in the environment. The driver moves a window
+into the Space once: a window that has been in it and left stays out. A try AppKit refuses is
+made again (after 0.5, 1, 2 and 4 seconds, then given up), and a new window's try waits a second
+after another window of the program left its Space: AppKit refuses while that Space is still
+closing, which is what a game's new window meets when the game makes its window anew. Never while
+the displays are captured. The driver says on stderr what it did.
 After aion2-mac-tweaks' winemac-fullscreen-space.patch.
 ---
- dlls/winemac.drv/cocoa_window.h |  3 ++
- dlls/winemac.drv/cocoa_window.m | 54 ++++++++++++++++++++++++++++++++-
- dlls/winemac.drv/macdrv_cocoa.h |  1 +
- dlls/winemac.drv/macdrv_main.c  | 11 +++++++
- 4 files changed, 68 insertions(+), 1 deletion(-)
+ dlls/winemac.drv/cocoa_window.h |   7 ++
+ dlls/winemac.drv/cocoa_window.m | 156 +++++++++++++++++++++++++++++++-
+ dlls/winemac.drv/macdrv_cocoa.h |   1 +
+ dlls/winemac.drv/macdrv_main.c  |  11 +++
+ 4 files changed, 174 insertions(+), 1 deletion(-)
 
 diff --git a/dlls/winemac.drv/cocoa_window.h b/dlls/winemac.drv/cocoa_window.h
-index f8dc941d387..74845df27cb 100644
+index f8dc941..2945344 100644
 --- a/dlls/winemac.drv/cocoa_window.h
 +++ b/dlls/winemac.drv/cocoa_window.h
-@@ -77,6 +77,9 @@ @interface WineWindow : NSPanel <NSWindowDelegate>
+@@ -77,6 +77,13 @@ @interface WineWindow : NSPanel <NSWindowDelegate>
  
      BOOL enteringFullScreen;
      BOOL exitingFullScreen;
-+    /* BorderlessFullscreenSpace: the driver moved, or tried to move, this window into a
-+       full-screen Space of its own.  It does that once per window. */
-+    BOOL fullscreenSpaceTried;
++    /* BorderlessFullscreenSpace: the driver moves this window into a full-screen Space of
++       its own.  Done: no (more) tries, because it has been in the Space (a window that left
++       it stays out), cannot take one, or was given up.  Pending: a try is scheduled.
++       Tries: how often AppKit was asked. */
++    BOOL fullscreenSpaceDone;
++    BOOL fullscreenSpacePending;
++    int fullscreenSpaceTries;
      NSRect nonFullscreenFrame;
      NSTimeInterval enteredFullScreenTime;
  
 diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
-index 896d1ffce09..b565bf1569e 100644
+index 896d1ff..1a22480 100644
 --- a/dlls/winemac.drv/cocoa_window.m
 +++ b/dlls/winemac.drv/cocoa_window.m
 @@ -1289,9 +1289,15 @@ - (void) adjustFeaturesForState
@@ -58,80 +66,193 @@ index 896d1ffce09..b565bf1569e 100644
              if (pendingMinimize)
              {
                  [self miniaturizeForWin32];
-@@ -2098,7 +2107,47 @@ - (void) updateFullscreen
+@@ -2098,9 +2107,137 @@ - (void) updateFullscreen
                  [controller updateFullscreenWindows];
  
              [controller adjustWindowLevels];
 +
 +            if (borderless_fullscreen_space && !([self styleMask] & NSWindowStyleMaskTitled))
 +                [self adjustFullScreenBehavior:[self collectionBehavior]];
-         }
++        }
 +
 +        [self enterFullscreenSpaceIfWanted];
 +    }
 +
 +    /* BorderlessFullscreenSpace: move a borderless window that covers the screen into a
 +       full-screen Space of its own, once it has settled (the frame change that made it cover
-+       the screen is still being processed).  Once per window: a window that left the Space,
-+       by the player's hand or because AppKit refused, stays out.  The lines go to stderr
-+       whatever WINEDEBUG says, so that a session's log tells what happened. */
++       the screen is still being processed).
++
++       A window that has been in the Space and left it, by the player's hand, stays out.  A
++       window AppKit refused is another matter: AppKit refuses while another Space of this
++       program is still closing, which is what a game's new window meets when the game makes
++       its window anew (the old window's Space takes about half a second to close; seen
++       2026-11-27 and 2026-11-30).  So a new window's try waits until a second has passed since
++       a window of this program left its Space, and a try AppKit refuses is made again after
++       0.5, 1, 2 and 4 seconds; then it is given up.
++
++       The lines go to stderr whatever WINEDEBUG says, so that a session's log tells what
++       happened. */
++#define FULLSCREEN_SPACE_TRIES  5    /* the first try and four more */
++#define FULLSCREEN_SPACE_SETTLE 1.0  /* seconds after a window of this program left a Space */
++    static NSTimeInterval fullscreenSpaceLeftTime;
++
 +    - (void) enterFullscreenSpaceIfWanted
 +    {
-+        if (!borderless_fullscreen_space || fullscreenSpaceTried || !fullscreen ||
++        if (!borderless_fullscreen_space || fullscreenSpaceDone || fullscreenSpacePending || !fullscreen ||
 +            ([self styleMask] & NSWindowStyleMaskTitled))
 +            return;
 +
-+        dispatch_async(dispatch_get_main_queue(), ^{
-+            if (fullscreenSpaceTried || !fullscreen || ![self isVisible] || enteringFullScreen ||
-+                ([self styleMask] & (NSWindowStyleMaskFullScreen | NSWindowStyleMaskTitled)))
-+                return;
++        [self scheduleFullscreenSpaceTryAfter:0];
++    }
 +
-+            fullscreenSpaceTried = TRUE;
-+            if ([[WineApplicationController sharedController] areDisplaysCaptured])
-+                fprintf(stderr, "winemac: fullscreen space: not entered, the displays are captured\n");
-+            else if (self.disabled || maximized)
-+                fprintf(stderr, "winemac: fullscreen space: not entered, the window is disabled or maximized\n");
++    - (void) scheduleFullscreenSpaceTryAfter:(NSTimeInterval)delay
++    {
++        NSTimeInterval sinceLeft = [[NSProcessInfo processInfo] systemUptime] - fullscreenSpaceLeftTime;
++
++        if (fullscreenSpaceLeftTime && sinceLeft >= 0 && sinceLeft < FULLSCREEN_SPACE_SETTLE &&
++            delay < FULLSCREEN_SPACE_SETTLE - sinceLeft)
++        {
++            delay = FULLSCREEN_SPACE_SETTLE - sinceLeft;
++            fprintf(stderr, "winemac: fullscreen space: waiting %d ms, another window's Space is closing\n",
++                    (int)(delay * 1000));
++        }
++
++        fullscreenSpacePending = TRUE;
++        if (delay <= 0)
++            dispatch_async(dispatch_get_main_queue(), ^{
++                fullscreenSpacePending = FALSE;
++                [self tryFullscreenSpace];
++            });
++        else
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
++                           dispatch_get_main_queue(), ^{
++                fullscreenSpacePending = FALSE;
++                [self tryFullscreenSpace];
++            });
++    }
++
++    - (void) tryFullscreenSpace
++    {
++        NSTimeInterval sinceLeft = [[NSProcessInfo processInfo] systemUptime] - fullscreenSpaceLeftTime;
++
++        if (fullscreenSpaceDone || fullscreenSpacePending || !fullscreen || ![self isVisible] ||
++            self.closing || pendingOrderOut || enteringFullScreen ||
++            ([self styleMask] & (NSWindowStyleMaskFullScreen | NSWindowStyleMaskTitled)))
++            return;
++
++        /* (a window left its Space while this try waited) */
++        if (fullscreenSpaceLeftTime && sinceLeft >= 0 && sinceLeft < FULLSCREEN_SPACE_SETTLE)
++        {
++            [self scheduleFullscreenSpaceTryAfter:0];
++            return;
++        }
++
++        /* (a try after a refusal never takes the player out of another program: it is made
++           again when this window is the key window again) */
++        if (fullscreenSpaceTries && ![NSApp isActive])
++            return;
++
++        if ([[WineApplicationController sharedController] areDisplaysCaptured])
++        {
++            fullscreenSpaceDone = TRUE;
++            fprintf(stderr, "winemac: fullscreen space: not entered, the displays are captured\n");
++        }
++        else if (self.disabled || maximized)
++        {
++            fullscreenSpaceDone = TRUE;
++            fprintf(stderr, "winemac: fullscreen space: not entered, the window is disabled or maximized\n");
++        }
++        else
++        {
++            [self adjustFullScreenBehavior:[self collectionBehavior]];
++            if ([self collectionBehavior] & NSWindowCollectionBehaviorFullScreenPrimary)
++            {
++                if (fullscreenSpaceTries++)
++                    fprintf(stderr, "winemac: fullscreen space: entering, try %d of %d\n",
++                            fullscreenSpaceTries, FULLSCREEN_SPACE_TRIES);
++                else
++                    fprintf(stderr, "winemac: fullscreen space: entering\n");
++                [self toggleFullScreen:nil];
++            }
 +            else
 +            {
-+                [self adjustFullScreenBehavior:[self collectionBehavior]];
-+                if ([self collectionBehavior] & NSWindowCollectionBehaviorFullScreenPrimary)
-+                {
-+                    fprintf(stderr, "winemac: fullscreen space: entering\n");
-+                    [self toggleFullScreen:nil];
-+                }
-+                else
-+                    fprintf(stderr, "winemac: fullscreen space: not entered, the window cannot take a Space of its own\n");
++                fullscreenSpaceDone = TRUE;
++                fprintf(stderr, "winemac: fullscreen space: not entered, the window cannot take a Space of its own\n");
 +            }
-+        });
+         }
      }
  
++    /* AppKit refused the try this driver made: once more after a while, or given up. */
++    - (void) fullscreenSpaceRefused
++    {
++        static const NSTimeInterval delays[FULLSCREEN_SPACE_TRIES - 1] = { 0.5, 1.0, 2.0, 4.0 };
++
++        if (!borderless_fullscreen_space || !fullscreenSpaceTries || fullscreenSpaceDone ||
++            fullscreenSpacePending || self.closing || pendingOrderOut)
++            return;
++
++        if (fullscreenSpaceTries >= FULLSCREEN_SPACE_TRIES)
++        {
++            fullscreenSpaceDone = TRUE;
++            fprintf(stderr, "winemac: fullscreen space: given up after %d tries\n", fullscreenSpaceTries);
++            return;
++        }
++
++        [self scheduleFullscreenSpaceTryAfter:delays[fullscreenSpaceTries - 1]];
++    }
++
      /* Cocoa rounds a frame to whole points, which are two Windows pixels in
-@@ -3183,6 +3232,7 @@ - (void) windowDidEnterFullScreen:(NSNotification*)notification
+        retina mode, and may also move or resize it, below the menu bar for
+        example.  Remember the content rect Wine set and what Cocoa made of
+@@ -3108,6 +3245,9 @@ - (void)windowDidBecomeKey:(NSNotification *)notification
+         if (event)
+             [self flagsChanged:event];
+ 
++        /* (a try for a full-screen Space that waited for the player to come back) */
++        [self enterFullscreenSpaceIfWanted];
++
+         /* AppKit makes the next window key right after the window it takes
+            the key status from (see windowDidResignKey:). */
+         if (keyLostToUndoneMinimize)
+@@ -3183,6 +3323,12 @@ - (void) windowDidEnterFullScreen:(NSNotification*)notification
      {
          enteringFullScreen = FALSE;
          enteredFullScreenTime = [[NSProcessInfo processInfo] systemUptime];
-+        if (borderless_fullscreen_space) fprintf(stderr, "winemac: fullscreen space: entered\n");
++        if (borderless_fullscreen_space)
++        {
++            /* it has been in the Space: from here on it is the player's whether it stays */
++            fullscreenSpaceDone = TRUE;
++            fprintf(stderr, "winemac: fullscreen space: entered\n");
++        }
          if (pendingOrderOut)
              [self doOrderOut];
      }
-@@ -3190,6 +3240,7 @@ - (void) windowDidEnterFullScreen:(NSNotification*)notification
+@@ -3190,6 +3336,11 @@ - (void) windowDidEnterFullScreen:(NSNotification*)notification
      - (void) windowDidExitFullScreen:(NSNotification*)notification
      {
          exitingFullScreen = FALSE;
-+        if (borderless_fullscreen_space) fprintf(stderr, "winemac: fullscreen space: left\n");
++        if (borderless_fullscreen_space)
++        {
++            fullscreenSpaceLeftTime = [[NSProcessInfo processInfo] systemUptime];
++            fprintf(stderr, "winemac: fullscreen space: left\n");
++        }
          [self setFrameAndWineFrame:nonFullscreenFrame];
          [self windowDidResize:nil];
          /* AppKit dropped the full-screen presentation options, bit included. */
-@@ -3202,6 +3253,7 @@ - (void) windowDidFailToEnterFullScreen:(NSWindow*)window
+@@ -3202,8 +3353,11 @@ - (void) windowDidFailToEnterFullScreen:(NSWindow*)window
      {
          enteringFullScreen = FALSE;
          enteredFullScreenTime = 0;
 +        if (borderless_fullscreen_space) fprintf(stderr, "winemac: fullscreen space: AppKit did not enter it\n");
          if (pendingOrderOut)
              [self doOrderOut];
++        else
++            [self fullscreenSpaceRefused];
      }
+ 
+     - (void) windowDidFailToExitFullScreen:(NSWindow*)window
 diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
-index 51c7158b10d..58cf9bbf202 100644
+index 51c7158..58cf9bb 100644
 --- a/dlls/winemac.drv/macdrv_cocoa.h
 +++ b/dlls/winemac.drv/macdrv_cocoa.h
 @@ -110,6 +110,7 @@
@@ -143,7 +264,7 @@ index 51c7158b10d..58cf9bbf202 100644
  extern bool use_gcmouse;
  extern bool ime_fallback_position_set;
 diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
-index 132fce998c6..5ac3620bc00 100644
+index 132fce9..5ac3620 100644
 --- a/dlls/winemac.drv/macdrv_main.c
 +++ b/dlls/winemac.drv/macdrv_main.c
 @@ -49,6 +49,7 @@ bool allow_software_rendering = false;

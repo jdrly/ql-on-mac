@@ -122,7 +122,7 @@ make shadercheck   # macOS: the shaders through Metal's compiler, each specializ
 make smoke         # macOS: 50 pixel checks of the Metal backend, without Wine
 ```
 
-`make test` runs 385 checks against the recording backend. They also pass under the undefined
+`make test` runs 2,062 checks against the recording backend. They also pass under the undefined
 behaviour sanitizer, and under the address sanitizer with leak detection off, because the test's
 recording backend never frees what it records.
 

@@ -33,6 +33,7 @@ struct Uniforms
 #define ENV_REPLACE 2u
 #define ENV_DECAL 3u
 #define ENV_ADD 4u
+#define ENV_BLEND 5u
 #define TEX_NO_ALPHA 1u
 #define TEX_NO_COLOR 2u
 #define UNIFORM_COLOR_ARRAY 1u
@@ -50,9 +51,16 @@ struct VertexIn
     float2 texcoord1 [[attribute(3)]];
 };
 
+// For a game that draws a surface once by this function and again by a translated program where
+// depth is equal (id Tech 4), the backend defines this as ", invariant" and compiles with the
+// position's invariance kept. For every other game it is nothing, and the source is what it was.
+#ifndef GLMT_INVARIANT
+#define GLMT_INVARIANT
+#endif
+
 struct VertexOut
 {
-    float4 position [[position]];
+    float4 position [[position GLMT_INVARIANT]];
     float4 color;
     float2 texcoord0;
     float2 texcoord1;
@@ -92,6 +100,10 @@ static float4 texture_environment(float4 incoming, float4 texel, uint mode, uint
         return float4(mix(incoming.rgb, texel.rgb, no_alpha ? 1.0 : texel.a), incoming.a);
     case ENV_ADD:
         return float4(no_color ? incoming.rgb : incoming.rgb + texel.rgb, incoming.a * texel.a);
+    case ENV_BLEND:
+        // GL_BLEND with the environment color (0, 0, 0, 0), its default: Quake's inverted
+        // lightmaps. glmt does not take another environment color.
+        return float4(no_color ? incoming.rgb : incoming.rgb * (1.0 - texel.rgb), incoming.a * texel.a);
     default: // ENV_MODULATE
         return incoming * texel;
     }
@@ -158,4 +170,29 @@ vertex ClearOut glmt_clear_vertex(uint vertex_id [[vertex_id]], constant ClearUn
 fragment float4 glmt_clear_fragment(constant ClearUniforms &u [[buffer(0)]])
 {
     return u.color;
+}
+
+// A rectangle of the frame into a texture (the backend's copy_frame): drawn over the destination
+// rectangle, which the viewport is. A texture's row 0 is OpenGL's t = 0 and holds the frame's
+// bottom row; the frame's own texture has its top row first. So destination row j reads the
+// frame's row height - 1 - (y + j). The result is opaque: the game asks for a texture without alpha.
+struct CopyUniforms
+{
+    int4 place;  // xoffset, yoffset in the destination; x, y in the frame (OpenGL's, from the bottom)
+    int4 size;   // the frame's height
+};
+
+vertex ClearOut glmt_copy_vertex(uint vertex_id [[vertex_id]])
+{
+    ClearOut out;
+    float2 corner = float2((vertex_id << 1) & 2, vertex_id & 2);
+    out.position = float4(corner * 2.0 - 1.0, 0.0, 1.0);
+    return out;
+}
+
+fragment float4 glmt_copy_fragment(ClearOut in [[stage_in]], texture2d<float> frame [[texture(0)]], constant CopyUniforms &u [[buffer(0)]])
+{
+    int2 at = int2(in.position.xy) - u.place.xy;
+    int2 from = int2(u.place.z + at.x, u.size.x - 1 - (u.place.w + at.y));
+    return float4(frame.read(uint2(from)).rgb, 1.0);
 }

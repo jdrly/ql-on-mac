@@ -114,6 +114,7 @@ enum glmt_tex_env
     GLMT_ENV_REPLACE,
     GLMT_ENV_DECAL,
     GLMT_ENV_ADD,
+    GLMT_ENV_BLEND, /* with the environment color at its default, 0: incoming * (1 - texture) */
 };
 #define GLMT_TEX_NO_ALPHA 0x1u /* the texture has no alpha of its own (RGB, luminance) */
 #define GLMT_TEX_NO_COLOR 0x2u /* the texture has no color of its own (alpha) */
@@ -149,6 +150,7 @@ enum glmt_cmd_op
 {
     GLMT_CMD_CLEAR = 1,
     GLMT_CMD_DRAW = 2,
+    GLMT_CMD_DRAW_PROGRAM = 3, /* id Tech 4: a draw under a vertex program */
 };
 
 struct glmt_cmd
@@ -183,6 +185,11 @@ struct glmt_cmd_draw
     uint32_t depth;    /* GLMT_DEPTH_* */
     uint32_t stencil;  /* GLMT_STENCIL_* */
     uint32_t stencil_ref;
+    /* Two-sided stencil (GL_EXT_stencil_two_side, id Tech 4's shadow volumes in one draw): the
+     * key and the reference of back-facing polygons; `stencil` is then the front's. 0: one key
+     * for both faces, as ever. */
+    uint32_t stencil_back;
+    uint32_t stencil_back_ref;
     uint32_t raster;   /* GLMT_RASTER_* */
     float depth_bias_factor;
     float depth_bias_units;
@@ -202,6 +209,61 @@ struct glmt_cmd_draw
     int32_t base_vertex;   /* added to each index */
 };
 
+/* ---- id Tech 4's draw: a vertex program's function and a fragment function, attributes by number ----
+ * The fixed-function packet above stays as it is for the games that draw with it. */
+#define GLMT_PROGRAM_ATTRIBS 16
+#define GLMT_PROGRAM_TEXTURES 8
+
+enum glmt_attrib_format
+{
+    GLMT_ATTRIB_NONE,   /* the vertex function does not read this attribute */
+    GLMT_ATTRIB_FLOAT1,
+    GLMT_ATTRIB_FLOAT2,
+    GLMT_ATTRIB_FLOAT3,
+    GLMT_ATTRIB_FLOAT4,
+    GLMT_ATTRIB_UBYTE4_NORM, /* 4 unsigned bytes as 0 to 1 */
+    GLMT_ATTRIB_UBYTE4,      /* 4 unsigned bytes as 0 to 255 */
+};
+
+enum glmt_tex_target
+{
+    GLMT_TARGET_2D,
+    GLMT_TARGET_CUBE,
+};
+
+struct glmt_attrib
+{
+    uint32_t offset; /* arena offset of vertex 0 of this draw's range */
+    uint16_t stride; /* bytes from one vertex to the next; 0: one value for every vertex */
+    uint8_t format;  /* enum glmt_attrib_format */
+    uint8_t pad;
+};
+
+struct glmt_cmd_draw_program
+{
+    struct glmt_cmd hdr;
+    uint32_t vertex_program;   /* a backend program */
+    uint32_t fragment_program; /* a backend program; 0: the fixed-function fragment, the color as it comes */
+    uint32_t pipeline;         /* of GLMT_PIPE_*: the blend bits and the color mask */
+    uint32_t depth, stencil, stencil_ref, raster;
+    uint32_t stencil_back, stencil_back_ref; /* as in glmt_cmd_draw */
+    float depth_bias_factor, depth_bias_units;
+    int32_t viewport[4];
+    float depth_range[2];
+    int32_t scissor[4];
+    struct glmt_attrib attrib[GLMT_PROGRAM_ATTRIBS];
+    uint32_t texture[GLMT_PROGRAM_TEXTURES]; /* a backend texture, 0: none (the backend samples white) */
+    uint32_t sampler[GLMT_PROGRAM_TEXTURES];
+    uint8_t target[GLMT_PROGRAM_TEXTURES];   /* enum glmt_tex_target: what the fragment function declares */
+    uint32_t vertex_params;   /* arena offsets of the functions' float4 parameters; GLMT_NO_OFFSET: none */
+    uint32_t fragment_params;
+    uint32_t primitive;
+    uint32_t vertex_count;
+    uint32_t index_offset; /* arena offset of uint32 indices; GLMT_NO_OFFSET: not indexed */
+    uint32_t index_count;
+    int32_t base_vertex;
+};
+
 struct glmt_backend
 {
     const char *name;
@@ -219,6 +281,9 @@ struct glmt_backend
     void (*texture_upload)(struct glmt_backend *be, uint32_t texture, int level, int x, int y,
                            int width, int height, const uint8_t *rgba);
     void (*texture_destroy)(struct glmt_backend *be, uint32_t texture);
+    /* Optional (NULL: the backend keeps no pixels, and what is read is black). A level of a texture
+     * as RGBA 8888, rows tightly packed, the first row at t = 0: what texture_upload put there. */
+    void (*texture_read)(struct glmt_backend *be, uint32_t texture, int level, uint8_t *rgba);
 
     /* size bytes of the frame arena, aligned to align (a power of two), and their offset. The
      * memory is valid, and the offset means the same, until present or arena_next. NULL: the arena
@@ -240,6 +305,29 @@ struct glmt_backend
     /* Optional: text to end the statistics' frame-time line with (how many frames went to the
      * display), for the frames since the last call. Writes nothing if it has nothing to say. */
     void (*frame_note)(struct glmt_backend *be, void *surface, char *note, size_t size);
+
+    /* ---- for the games with programs and cube maps; NULL in a backend that has none ---- */
+
+    /* A cube of RGBA 8888 faces, size x size, with levels mip levels. Returns its id (destroyed with
+     * texture_destroy), 0 on failure. face: 0 to 5 in OpenGL's order (+x, -x, +y, -y, +z, -z). */
+    uint32_t (*texture_create_cube)(struct glmt_backend *be, int size, int levels);
+    void (*texture_upload_cube)(struct glmt_backend *be, uint32_t texture, int face, int level, int size,
+                                const uint8_t *rgba);
+    /* Compiles a translated program: source is Metal Shading Language with one function of that
+     * name (arbprog.h; the backend puts glmt_arb_msl_prelude before it). Called when the game hands
+     * the program over, never at a draw. Returns its id, 0 if it does not compile. */
+    uint32_t (*program_create)(struct glmt_backend *be, int fragment, const char *source, const char *function);
+    void (*program_destroy)(struct glmt_backend *be, uint32_t program);
+
+    /* Optional, the two together (id Tech 4's "current render" image): a 2D texture of one level
+     * that the frame can be copied into, and the copy. copy_frame puts the width by height
+     * rectangle of the surface at (x, y), in OpenGL's coordinates with the bottom row first, into
+     * the texture at (xoffset, yoffset), where row 0 is t = 0 as in every texture of glmt's; the
+     * rectangle lies inside the surface. Everything submitted before is in the copy, nothing is
+     * waited for. clear: the rest of the texture becomes opaque black first. */
+    uint32_t (*texture_create_target)(struct glmt_backend *be, int width, int height);
+    void (*copy_frame)(struct glmt_backend *be, void *surface, uint32_t texture, int xoffset, int yoffset, int x, int y,
+                       int width, int height, int clear);
 };
 
 /* Counts packets and throws them away. */

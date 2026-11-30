@@ -73,6 +73,8 @@ static void null_texture_upload(struct glmt_backend *be, uint32_t texture, int l
     (void)rgba;
 }
 
+/* (no texture_read: the null backend keeps no pixels) */
+
 static void null_texture_destroy(struct glmt_backend *be, uint32_t texture)
 {
     (void)be;

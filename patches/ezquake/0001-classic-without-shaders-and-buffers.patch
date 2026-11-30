@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] Classic renderer: start and draw without shader and buffer
+ objects.
+
+On an OpenGL that has neither (below 2.0, no extensions for them) the classic renderer is meant to
+draw in immediate mode, and three places did not follow:
+
+- R_ProgramCompileAll compiled every program at startup whatever the driver has, through
+  glCreateShader and the other pointers that are NULL there.
+- Without buffer objects most of the buffer API was left NULL. Callers that do not ask
+  buffers.supported first called a null pointer. Every call is a stub now.
+- The buffer that immediate-mode alias models are interpolated into was allocated by
+  R_CreateAliasModelVBO only, which runs when buffer objects exist.
+---
+ src/gl_buffers.c | 22 ++++++++++++++++++++++
+ src/gl_program.c | 11 +++++++++++
+ src/glc_main.c   |  7 +++++++
+ 3 files changed, 40 insertions(+)
+
+diff --git a/src/gl_buffers.c b/src/gl_buffers.c
+index 5fce556c..a420f7ba 100644
+--- a/src/gl_buffers.c
++++ b/src/gl_buffers.c
+@@ -629,6 +629,19 @@ uintptr_t R_Stub_BufferZero(r_buffer_id ref)
+ 	return 0;
+ }
+ 
++// Without buffer objects every call of the API is a stub: the callers that do not ask
++// buffers.supported first (GLC_AllocateAliasPoseBuffer, the HUD's setup) then do nothing instead
++// of calling a null pointer.
++static size_t R_Stub_BufferSize(r_buffer_id id) { return 0; }
++static qbool R_Stub_BufferCreate(r_buffer_id id, buffertype_t type, const char* name, int size, void* data, bufferusage_t usage) { return false; }
++static void R_Stub_BufferBind(r_buffer_id id) {}
++static void R_Stub_BufferBindBase(r_buffer_id id, unsigned int index) {}
++static void R_Stub_BufferBindRange(r_buffer_id id, unsigned int index, ptrdiff_t offset, int size) {}
++static void R_Stub_BufferUnBind(buffertype_t type) {}
++static void R_Stub_BufferUpdate(r_buffer_id id, int size, void* data) {}
++static void R_Stub_BufferUpdateSection(r_buffer_id id, ptrdiff_t offset, int size, const void* data) {}
++static void R_Stub_BufferEnsureSize(r_buffer_id id, int size) {}
++
+ void GL_InitialiseBufferHandling(api_buffers_t* api)
+ {
+ 	qbool buffers_supported = renderer.vaos_supported;
+@@ -689,6 +702,15 @@ void GL_InitialiseBufferHandling(api_buffers_t* api)
+ 		api->InitialiseState = api->Shutdown = R_Stub_NoOperation;
+ 		api->StartFrame = api->EndFrame = R_Stub_NoOperation;
+ 		api->BufferOffset = R_Stub_BufferZero;
++		api->Size = R_Stub_BufferSize;
++		api->Create = R_Stub_BufferCreate;
++		api->Bind = api->SetElementArray = R_Stub_BufferBind;
++		api->BindBase = R_Stub_BufferBindBase;
++		api->BindRange = R_Stub_BufferBindRange;
++		api->UnBind = R_Stub_BufferUnBind;
++		api->Update = api->Resize = R_Stub_BufferUpdate;
++		api->UpdateSection = R_Stub_BufferUpdateSection;
++		api->EnsureSize = R_Stub_BufferEnsureSize;
+ 
+ 		Con_Printf("Using GL buffers: disabled\n");
+ 	}
+diff --git a/src/gl_program.c b/src/gl_program.c
+index 9a37b705..2ae6c365 100644
+--- a/src/gl_program.c
++++ b/src/gl_program.c
+@@ -1278,6 +1278,12 @@ qbool R_ProgramCompileWithInclude(r_program_id program_id, const char* included_
+ {
+ 	gl_program_t* program = R_CurrentSubProgram(program_id);
+ 
++	if (!(glConfig.supported_features & R_SUPPORT_RENDERING_SHADERS)) {
++		// No shader objects in this OpenGL: glCreateShader and the others are NULL.
++		// (R_ProgramCompileAll asks for every program at startup, whatever the driver has.)
++		return false;
++	}
++
+ 	memset(program->shader_handles, 0, sizeof(program->shader_handles));
+ 	Q_free(program->included_definitions);
+ 	program->included_definitions = included_definitions ? Q_strdup(included_definitions) : NULL;
+@@ -1453,6 +1459,11 @@ void R_ProgramCompileAll(void)
+ 	int i;
+ 	int sub_program;
+ 
++	if (!(glConfig.supported_features & R_SUPPORT_RENDERING_SHADERS)) {
++		// nothing to compile with: the compile functions go on to set uniforms
++		return;
++	}
++
+ 	for (i = 0; i < r_program_count; ++i) {
+ 		for (sub_program = 0; sub_program < MAX_SUBPROGRAMS; ++sub_program) {
+ 			gl_program_t* prog = R_SpecificSubProgram(i, sub_program);
+diff --git a/src/glc_main.c b/src/glc_main.c
+index ffd293f8..ba88388d 100644
+--- a/src/glc_main.c
++++ b/src/glc_main.c
+@@ -216,6 +216,13 @@ void GLC_PrepareModelRendering(qbool vid_restart)
+ 		R_CreateAliasModelVBO();
+ 		R_BrushModelCreateVBO();
+ 	}
++	else {
++		// R_CreateAliasModelVBO is what allocates the buffer immediate-mode alias models are
++		// interpolated into; without buffer objects nothing else does
++		extern void GLC_AllocateAliasPoseBuffer(void);
++
++		GLC_AllocateAliasPoseBuffer();
++	}
+ 
+ 	renderer.ProgramsInitialise();
+ }

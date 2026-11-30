@@ -70,7 +70,10 @@ GL(void, glStencilFunc, (GLenum, GLint, GLuint));
 GL(void, glStencilOp, (GLenum, GLenum, GLenum));
 GL(void, glClearStencil, (GLint));
 GL(void, glFinish, (void));
+GL(void, glGetTexImage, (GLenum, GLint, GLenum, GLenum, void *));
+GL(void, glCopyTexSubImage2D, (GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei));
 GL(GLenum, glGetError, (void));
+GL(const GLubyte *, glGetString, (GLenum));
 #undef GL
 
 static int failures, checks;
@@ -92,7 +95,7 @@ static void load(void)
     LOAD(glDisableClientState) LOAD(glVertexPointer) LOAD(glColorPointer) LOAD(glTexCoordPointer) LOAD(glLockArraysEXT)
     LOAD(glUnlockArraysEXT) LOAD(glDrawElements) LOAD(glPushAttrib) LOAD(glPopAttrib) LOAD(glPushClientAttrib)
     LOAD(glPopClientAttrib) LOAD(glPolygonOffset) LOAD(glStencilFunc) LOAD(glStencilOp) LOAD(glClearStencil)
-    LOAD(glFinish) LOAD(glGetError)
+    LOAD(glFinish) LOAD(glGetError) LOAD(glGetTexImage) LOAD(glCopyTexSubImage2D) LOAD(glGetString)
 #undef LOAD
 }
 
@@ -126,6 +129,17 @@ static void quad(float x0, float y0, float x1, float y1, float z)
 }
 
 static void full_quad(void) { quad(-1, -1, 1, 1, 0); }
+
+/* A texel read back with glGetTexImage: p points at its four bytes. */
+static void expect_texel(const char *what, const uint8_t *p, int r, int g, int b, int a)
+{
+    checks++;
+    if (abs(p[0] - r) > 3 || abs(p[1] - g) > 3 || abs(p[2] - b) > 3 || abs(p[3] - a) > 3)
+    {
+        failures++;
+        printf("FAIL %s: the texel is %d %d %d %d, expected %d %d %d %d\n", what, p[0], p[1], p[2], p[3], r, g, b, a);
+    }
+}
 
 static void clear(float r, float g, float b)
 {
@@ -416,6 +430,50 @@ static void scenes(void)
     full_quad(); /* the game's state again: textured, no blend, the whole viewport, white */
     expect("state after glPopAttrib", 48, 48, 255, 0, 0);
     expect("state after glPopAttrib", 16, 16, 255, 0, 0);
+
+    /* What ezQuake's classic renderer adds to id Tech 3's set. Its lightmaps are stored inverted
+     * and drawn with the GL_BLEND environment on the second unit: the first unit's color times
+     * one minus the lightmap. Only ezQuake is given these (GLMT_FEATURE_EZQUAKE), so the scene runs
+     * when the library is ezQuake's: built for it (make GAME=EZQUAKE ... smoke), or by name
+     * (GLMT_PROGRAM=ezquake). For every other game the checks before this are the whole run, and
+     * the two names loaded for it are the stubs they always were. */
+    if (strstr((const char *)glGetString(GL_EXTENSIONS), "GL_ARB_texture_non_power_of_two"))
+    {
+        static const uint8_t quarter[] = {64, 64, 64, 255};
+        uint8_t back[16];
+
+        clear(0, 0, 0);
+        glBindTexture(GL_TEXTURE_2D, 100);
+        glActiveTextureARB(GL_TEXTURE0 + 1);
+        glEnable(GL_TEXTURE_2D);
+        texture(103, 1, 1, quarter, GL_RGBA8);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_BLEND);
+        glColor4f(1, 1, 1, 1);
+        full_quad();
+        expect("blend environment, red texel", 16, 16, 191, 0, 0);
+        expect("blend environment, blue texel", 16, 48, 0, 0, 191);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        glDisable(GL_TEXTURE_2D);
+        glActiveTextureARB(GL_TEXTURE0);
+
+        /* a texture that has been drawn with, read back: the rows as they were uploaded */
+        memset(back, 0, sizeof(back));
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, back);
+        expect_texel("glGetTexImage, texel 0,0", back, 255, 0, 0, 255);
+        expect_texel("glGetTexImage, texel 1,0", back + 4, 0, 255, 0, 255);
+        expect_texel("glGetTexImage, texel 0,1", back + 8, 0, 0, 255, 255);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_BGRA, GL_UNSIGNED_BYTE, back);
+        expect_texel("glGetTexImage as BGRA", back, 0, 0, 255, 255);
+
+        /* a piece of the framebuffer into the texture: the bottom left pixel, which the quad above
+         * left red at three quarters, into texel 1,1 */
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 1, 1, 0, 0, 1, 1);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, back);
+        expect_texel("glCopyTexSubImage2D", back + 12, 191, 0, 0, 255);
+        expect_texel("glCopyTexSubImage2D leaves the rest", back, 255, 0, 0, 255);
+        full_quad();
+        expect("the copied texel draws", 48, 48, 191, 0, 0);
+    }
     glDisable(GL_TEXTURE_2D);
 }
 

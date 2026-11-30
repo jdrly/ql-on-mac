@@ -4,21 +4,7 @@
 #include "api.h"
 #include "internal.h"
 
-/* What Quake Live's renderer gets. GL_EXT_compiled_vertex_array is what puts id Tech 3 on
- * glDrawElements (r_primitives 2) instead of a glArrayElement call per index; the multitexture pair
- * gives lightmapped surfaces one pass instead of two. Nothing here promises shaders, framebuffer
- * objects or buffer objects, so the game stays on its fixed-function path. */
-static const char extensions[] =
-    "GL_ARB_multitexture "
-    "GL_EXT_compiled_vertex_array "
-    "GL_EXT_texture_env_add "
-    "GL_ARB_texture_env_add "
-    "GL_EXT_texture_filter_anisotropic "
-    "GL_EXT_texture_edge_clamp "
-    "GL_SGIS_texture_edge_clamp "
-    "GL_EXT_bgra";
-
-const char *glmt_extensions(void) { return extensions; }
+/* (the extension string and the version are the game's: game.c) */
 
 void glmt_set_error_at(struct glmt_context *c, GLenum error, const char *function)
 {
@@ -44,12 +30,15 @@ static bool *capability(struct glmt_context *c, GLenum cap)
     case GL_BLEND: return &c->blend;
     case GL_DEPTH_TEST: return &c->depth_test;
     case GL_STENCIL_TEST: return &c->stencil_test;
+    case GL_STENCIL_TEST_TWO_SIDE_EXT: return glmt_has(GLMT_FEATURE_IDTECH4) ? &c->stencil_two_side : NULL;
     case GL_CULL_FACE: return &c->cull_face;
     case GL_SCISSOR_TEST: return &c->scissor_test;
     case GL_POLYGON_OFFSET_FILL: return &c->polygon_offset_fill;
     case GL_CLIP_PLANE0: return &c->clip_plane0;
     case GL_TEXTURE_2D: return &c->unit[c->active_unit].enabled;
-    default: return NULL;
+    case GL_VERTEX_PROGRAM_ARB: return glmt_has(GLMT_FEATURE_ARB_PROGRAMS) ? &c->vertex_program : NULL;
+    case GL_FRAGMENT_PROGRAM_ARB: return glmt_has(GLMT_FEATURE_ARB_PROGRAMS) ? &c->fragment_program : NULL;
+    default: return glmt_has(GLMT_FEATURE_IDTECH4) ? glmt_idtech4_capability(c, cap) : NULL;
     }
 }
 
@@ -118,6 +107,7 @@ static void set_capability(struct glmt_context *c, GLenum cap, bool on)
 void glmt_glEnable(GLenum cap)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)cap);
     GLMT_TRACE_ARGS("cap 0x%04x", cap);
     set_capability(c, cap, true);
 }
@@ -125,6 +115,7 @@ void glmt_glEnable(GLenum cap)
 void glmt_glDisable(GLenum cap)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)cap);
     GLMT_TRACE_ARGS("cap 0x%04x", cap);
     set_capability(c, cap, false);
 }
@@ -139,6 +130,7 @@ GLboolean glmt_glIsEnabled(GLenum cap)
 void glmt_glAlphaFunc(GLenum func, GLclampf ref)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)func, (double)ref);
     if (!is_compare(func))
     {
         glmt_set_error(c, GL_INVALID_ENUM);
@@ -151,6 +143,8 @@ void glmt_glAlphaFunc(GLenum func, GLclampf ref)
 void glmt_glBlendFunc(GLenum sfactor, GLenum dfactor)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)sfactor, (double)dfactor);
+    GLMT_TRACE_ARGS("0x%04x, 0x%04x", sfactor, dfactor);
     c->blend_src = sfactor;
     c->blend_dst = dfactor;
 }
@@ -158,6 +152,8 @@ void glmt_glBlendFunc(GLenum sfactor, GLenum dfactor)
 void glmt_glDepthFunc(GLenum func)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)func);
+    GLMT_TRACE_ARGS("0x%04x", func);
     if (!is_compare(func))
     {
         glmt_set_error(c, GL_INVALID_ENUM);
@@ -169,12 +165,14 @@ void glmt_glDepthFunc(GLenum func)
 void glmt_glDepthMask(GLboolean flag)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)flag);
     c->depth_mask = flag != GL_FALSE;
 }
 
 void glmt_glDepthRange(GLclampd n, GLclampd f)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)n, (double)f);
     c->depth_near = n < 0.0 ? 0.0 : n > 1.0 ? 1.0 : n;
     c->depth_far = f < 0.0 ? 0.0 : f > 1.0 ? 1.0 : f;
 }
@@ -182,6 +180,7 @@ void glmt_glDepthRange(GLclampd n, GLclampd f)
 void glmt_glColorMask(GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)red, (double)green, (double)blue, (double)alpha);
     c->color_mask[0] = red != GL_FALSE;
     c->color_mask[1] = green != GL_FALSE;
     c->color_mask[2] = blue != GL_FALSE;
@@ -191,6 +190,7 @@ void glmt_glColorMask(GLboolean red, GLboolean green, GLboolean blue, GLboolean 
 void glmt_glCullFace(GLenum mode)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)mode);
     if (mode != GL_FRONT && mode != GL_BACK && mode != GL_FRONT_AND_BACK)
     {
         glmt_set_error(c, GL_INVALID_ENUM);
@@ -213,6 +213,7 @@ void glmt_glFrontFace(GLenum mode)
 void glmt_glPolygonMode(GLenum face, GLenum mode)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)face, (double)mode);
     if (mode != GL_POINT && mode != GL_LINE && mode != GL_FILL)
     {
         glmt_set_error(c, GL_INVALID_ENUM);
@@ -226,6 +227,7 @@ void glmt_glPolygonMode(GLenum face, GLenum mode)
 void glmt_glPolygonOffset(GLfloat factor, GLfloat units)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)factor, (double)units);
     c->polygon_offset_factor = factor;
     c->polygon_offset_units = units;
 }
@@ -233,6 +235,7 @@ void glmt_glPolygonOffset(GLfloat factor, GLfloat units)
 void glmt_glShadeModel(GLenum mode)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)mode);
     if (mode == GL_FLAT) GLMT_LOG_ONCE("glmt: glShadeModel(GL_FLAT) is drawn smooth");
     c->shade_model = mode;
 }
@@ -240,6 +243,7 @@ void glmt_glShadeModel(GLenum mode)
 void glmt_glScissor(GLint x, GLint y, GLsizei width, GLsizei height)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)x, (double)y, (double)width, (double)height);
     if (width < 0 || height < 0)
     {
         glmt_set_error(c, GL_INVALID_VALUE);
@@ -254,6 +258,7 @@ void glmt_glScissor(GLint x, GLint y, GLsizei width, GLsizei height)
 void glmt_glViewport(GLint x, GLint y, GLsizei width, GLsizei height)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)x, (double)y, (double)width, (double)height);
     GLMT_TRACE_ARGS("%d, %d, %d x %d", x, y, width, height);
     if (width < 0 || height < 0)
     {
@@ -293,9 +298,17 @@ void glmt_glClearStencil(GLint s)
 void glmt_glStencilFunc(GLenum func, GLint ref, GLuint mask)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)func, (double)ref, (double)mask);
     if (!is_compare(func))
     {
         glmt_set_error(c, GL_INVALID_ENUM);
+        return;
+    }
+    if (c->stencil_face == GL_BACK)
+    {
+        c->stencil_back_func = func;
+        c->stencil_back_ref = ref;
+        c->stencil_back_value_mask = mask;
         return;
     }
     c->stencil_func = func;
@@ -306,6 +319,14 @@ void glmt_glStencilFunc(GLenum func, GLint ref, GLuint mask)
 void glmt_glStencilOp(GLenum fail, GLenum zfail, GLenum zpass)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)fail, (double)zfail, (double)zpass);
+    if (c->stencil_face == GL_BACK)
+    {
+        c->stencil_back_sfail = fail;
+        c->stencil_back_zfail = zfail;
+        c->stencil_back_zpass = zpass;
+        return;
+    }
     c->stencil_sfail = fail;
     c->stencil_zfail = zfail;
     c->stencil_zpass = zpass;
@@ -314,6 +335,12 @@ void glmt_glStencilOp(GLenum fail, GLenum zfail, GLenum zpass)
 void glmt_glStencilMask(GLuint mask)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)mask);
+    if (c->stencil_face == GL_BACK)
+    {
+        c->stencil_back_write_mask = mask;
+        return;
+    }
     c->stencil_write_mask = mask;
 }
 
@@ -353,6 +380,42 @@ void glmt_glHint(GLenum target, GLenum mode)
     GLMT_CONTEXT();
     (void)target;
     (void)mode;
+}
+
+/* Fog is taken and not drawn: glmt's one fragment function has no fog term. A program that sets it
+ * up (ezQuake, for a map or a server that asks for fog) goes on without. */
+static void fog(struct glmt_context *c, GLenum pname)
+{
+    (void)c;
+    GLMT_LOG_ONCE("glmt: glFog(0x%04x): fog is not drawn", pname);
+}
+
+void glmt_glFogf(GLenum pname, GLfloat param)
+{
+    GLMT_CONTEXT();
+    (void)param;
+    fog(c, pname);
+}
+
+void glmt_glFogfv(GLenum pname, const GLfloat *params)
+{
+    GLMT_CONTEXT();
+    (void)params;
+    fog(c, pname);
+}
+
+void glmt_glFogi(GLenum pname, GLint param)
+{
+    GLMT_CONTEXT();
+    (void)param;
+    fog(c, pname);
+}
+
+void glmt_glFogiv(GLenum pname, const GLint *params)
+{
+    GLMT_CONTEXT();
+    (void)params;
+    fog(c, pname);
 }
 
 void glmt_glDrawBuffer(GLenum buf)
@@ -406,13 +469,13 @@ GLenum glmt_glGetError(void)
 const GLubyte *glmt_glGetString(GLenum name)
 {
     GLMT_CONTEXT(NULL);
+    if (glmt_has(GLMT_FEATURE_ARB_PROGRAMS) && name == GL_PROGRAM_ERROR_STRING_ARB) return (const GLubyte *)c->program_error;
     switch (name)
     {
     case GL_VENDOR: return (const GLubyte *)"glmt";
     case GL_RENDERER: return (const GLubyte *)"glmt (OpenGL on Metal)";
-    /* 1.3 is what glmt has all of: multitexture and the add environment are core there. */
-    case GL_VERSION: return (const GLubyte *)"1.3 glmt";
-    case GL_EXTENSIONS: return (const GLubyte *)extensions;
+    case GL_VERSION: return (const GLubyte *)glmt_game->version;
+    case GL_EXTENSIONS: return (const GLubyte *)glmt_game->extensions;
     default:
         glmt_set_error(c, GL_INVALID_ENUM);
         return NULL;
@@ -424,10 +487,27 @@ static int get_values(struct glmt_context *c, GLenum pname, double v[16])
 {
     const struct glmt_pixel_format *format = c->surface ? &c->surface->format : NULL;
 
+    if (glmt_has(GLMT_FEATURE_ARB_PROGRAMS) && pname == GL_PROGRAM_ERROR_POSITION_ARB)
+    {
+        v[0] = c->program_error_position;
+        return 1;
+    }
+    if (glmt_has(GLMT_FEATURE_IDTECH4))
+    {
+        int n = glmt_idtech4_get(c, pname, v);
+        if (n) return n;
+    }
+    /* ezQuake asks at start, for its multisampling setting: there is none. (No other game is given
+     * the name: for them it is unknown, as it was.) */
+    if (pname == GL_MAX_SAMPLES && glmt_has(GLMT_FEATURE_EZQUAKE))
+    {
+        v[0] = 0;
+        return 1;
+    }
     switch (pname)
     {
     case GL_MAX_TEXTURE_SIZE: v[0] = GLMT_MAX_TEXTURE_SIZE; return 1;
-    case GL_MAX_TEXTURE_UNITS: v[0] = GLMT_MAX_TEX_UNITS; return 1;
+    case GL_MAX_TEXTURE_UNITS: v[0] = glmt_game->tex_units; return 1;
     case GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: v[0] = GLMT_MAX_ANISOTROPY; return 1;
     case GL_MAX_VIEWPORT_DIMS: v[0] = v[1] = GLMT_MAX_TEXTURE_SIZE; return 2;
     case GL_MAX_MODELVIEW_STACK_DEPTH: v[0] = GLMT_MODELVIEW_STACK; return 1;

@@ -32,6 +32,9 @@
 # notarized app. That changes their bytes, so they no longer match the sha256 in their STAMP. The
 # backend compares the STAMP file only, and signs each file ad hoc again when it goes into the
 # engine.
+#
+# Before anything is signed the built bundle is looked through (scripts/check-bundle.zsh): no
+# folder of this Mac in any file, every program stripped, not a build for trying things out.
 set -euo pipefail
 here="${0:A:h:h}"
 repo="${here:h}"
@@ -60,9 +63,17 @@ URL_PREFIX="https://github.com/$REPO/releases/download/v$VERSION/"
 SPARKLE_BIN="$here/.cache/sparkle-$(sed -n 's/^SPARKLE_VERSION=//p' build.zsh)/bin"
 IDENTITY="${IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)}"
 [[ -n "$IDENTITY" ]] || fail "no Developer ID Application identity in the keychain"
-MACHO=(winemac.so win32u.so libglmt.dylib opengl32.so)
+MACHO=(winemac.so win32u.so libglmt.dylib opengl32.so winecoreaudio.so)
 
 [[ -f "$SRC/Contents/Resources/components/STAMP" ]] || fail "the app in dist has no components (a render-only build)"
+for f in $MACHO opengl32.dll; do [[ -s "$SRC/Contents/Resources/components/$f" ]] || fail "the app's components lack $f"; done
+# What must not go out: a folder of this Mac in any file of the bundle (0.1.0's files carried the
+# build's paths in their debug information), a program that is not stripped, a build for trying
+# things out, another bundle id than the one 0.1.0 has. Looked for in the built bundle, before
+# anything is signed: the export's guard reads the source tree only.
+say "looking through the bundle"
+BUNDLE_ID=cz.jandrly.qlonmac "$here/scripts/check-bundle.zsh" "$SRC" release || fail "the bundle has what must not go out (above): fix it and build again"
+[[ "$VERSION" != 0.1.0 && "$(printf '%s\n' 0.1.0 "$VERSION" | sort -V | tail -1)" == "$VERSION" ]] || fail "version $VERSION is not newer than 0.1.0: installs would not update to it"
 built=$(sed -n 's/^commit //p' "$SRC/Contents/Resources/VERSIONS")
 if [[ "$MODE" != --sign-only ]]; then
   key=$(plutil -extract SUPublicEDKey raw "$plist" 2>/dev/null || true)

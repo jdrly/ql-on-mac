@@ -74,7 +74,7 @@ void glmt_glPushAttrib(GLbitfield mask)
     ATTRIB_FIELDS(X)
 #undef X
     save->active_unit = c->active_unit;
-    for (int u = 0; u < GLMT_MAX_TEX_UNITS; u++)
+    for (int u = 0; u < GLMT_STATE_TEX_UNITS; u++)
     {
         save->unit_enabled[u] = c->unit[u].enabled;
         save->unit_bound[u] = c->unit[u].bound;
@@ -98,7 +98,7 @@ void glmt_glPopAttrib(void)
     if (save->mask & (bits)) memcpy(&c->field, &save->field, sizeof(save->field));
     ATTRIB_FIELDS(X)
 #undef X
-    for (int u = 0; u < GLMT_MAX_TEX_UNITS; u++)
+    for (int u = 0; u < GLMT_STATE_TEX_UNITS; u++)
     {
         if (save->mask & (GL_ENABLE_BIT | GL_TEXTURE_BIT)) c->unit[u].enabled = save->unit_enabled[u];
         if (save->mask & GL_CURRENT_BIT) memcpy(c->unit[u].texcoord, save->unit_texcoord[u], sizeof(save->unit_texcoord[u]));
@@ -142,7 +142,7 @@ void glmt_glPushClientAttrib(GLbitfield mask)
     save->client_unit = c->client_unit;
     save->vertex_array = c->vertex_array;
     save->color_array = c->color_array;
-    for (int u = 0; u < GLMT_MAX_TEX_UNITS; u++) save->texcoord_array[u] = c->unit[u].array;
+    for (int u = 0; u < GLMT_STATE_TEX_UNITS; u++) save->texcoord_array[u] = c->unit[u].array;
 }
 
 void glmt_glPopClientAttrib(void)
@@ -172,7 +172,7 @@ void glmt_glPopClientAttrib(void)
         c->client_unit = save->client_unit;
         c->vertex_array = save->vertex_array;
         c->color_array = save->color_array;
-        for (int u = 0; u < GLMT_MAX_TEX_UNITS; u++) c->unit[u].array = save->texcoord_array[u];
+        for (int u = 0; u < GLMT_STATE_TEX_UNITS; u++) c->unit[u].array = save->texcoord_array[u];
         /* What was copied under a lock before the push may be gone: copy again. */
         c->copy_serial++;
     }

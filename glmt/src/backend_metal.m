@@ -44,7 +44,9 @@
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <unistd.h>
 
+#include "arbprog.h"
 #include "backend.h"
 #include "internal.h"
 #include "shaders.inc"
@@ -59,6 +61,7 @@ struct bound_state
 {
     bool valid;
     uint32_t pipeline, depth, stencil, stencil_ref, raster;
+    uint32_t stencil_back, stencil_back_ref;
     float bias_factor, bias_units;
     int32_t viewport[4];
     float depth_range[2];
@@ -115,6 +118,10 @@ struct bound_state
     uint32_t flipPhase[10];
     double phaseCos, phaseSin; /* the same as a mean: the sum of each flip's place on the refresh's circle */
     uint32_t phaseCount;
+    /* (id Tech 4's statistics) Since the last statistics line: what the GPU took for the frames'
+     * command buffers, as Metal reports it when one is done. Under @synchronized(self). */
+    double gpuSum, gpuWorst;
+    uint32_t gpuCount;
 
     /* GLMT_PRESENT=async (async_main): what the game's thread and the surface's presenter thread
      * share, all of it under asyncLock. Presented handlers never take asyncLock. */
@@ -127,6 +134,20 @@ struct bound_state
     BOOL asyncPartial;     /* part of the frame being drawn is committed already: no copy now */
     uint64_t asyncSeq;     /* whole frames committed so far */
     double asyncSwapTime;  /* when the newest of them was swapped */
+
+    /* Depth and stencil that nobody reads are not written back to memory (id Tech 4 for now; see
+     * end_pass). Used on the thread that draws only. */
+    BOOL lazyStore;        /* the open pass's depth and stencil store actions are set when it ends */
+    BOOL frameClearedDS;   /* this frame's first pass began with a clear of depth and of stencil */
+    BOOL firstPass;        /* no pass of this frame has begun yet */
+    BOOL discardedDS;      /* the last frame's depth and stencil were not kept */
+
+    /* One frame on its way while the window is composited (async_main; id Tech 4 for now).
+     * Under @synchronized(self): the presented handlers write them. */
+    int asyncOnWay;        /* drawables presented and not reported yet */
+    int asyncSlowFlips;    /* flips in a row that took over 15 ms from the swap */
+    int asyncFastFlips;    /* flips in a row that took under 10 ms */
+    BOOL asyncComposited;  /* the window server shows the frames, not the display directly */
 }
 @end
 
@@ -137,6 +158,7 @@ struct bound_state
     {
         pthread_mutex_init(&asyncLock, NULL);
         pthread_cond_init(&asyncCond, NULL);
+        firstPass = YES;
     }
     return self;
 }
@@ -154,12 +176,20 @@ struct bound_state
 /* by specialization: bit 0 alpha test, bit 1 clip plane */
 @property(nonatomic, strong) NSArray<id<MTLFunction>> *vertexFunctions, *fragmentFunctions;
 @property(nonatomic, strong) id<MTLFunction> clearVertex, clearFragment;
+@property(nonatomic, strong) id<MTLRenderPipelineState> frameCopyPipeline; /* copy_frame's, made at its first use */
 /* state objects by key; NSNull for a key that failed, so it is reported once */
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, id> *pipelines, *depthStates, *samplers, *clearPipelines,
     *clearDepthStates;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLTexture>> *textures;
 @property(nonatomic) uint32_t nextTexture;
 @property(nonatomic, strong) id<MTLTexture> whiteTexture; /* for a unit without a texture */
+/* id Tech 4: the functions made of the game's programs, by id; the pipelines of a vertex and a
+ * fragment function with a vertex layout and blend state, by the bytes of struct program_key */
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLFunction>> *programs;
+@property(nonatomic) uint32_t nextProgram;
+@property(nonatomic, strong) NSMutableDictionary<NSData *, id> *programPipelines;
+@property(nonatomic, strong) id<MTLFunction> fixedFragment; /* for a vertex program without a fragment program */
+@property(nonatomic, strong) id<MTLTexture> whiteCube;
 @property(nonatomic, strong) id<MTLBuffer> constants;     /* for a stream a draw does not have */
 /* The arena being filled, and arenas no command buffer reads any more. */
 @property(nonatomic, strong) id<MTLBuffer> arena;
@@ -291,9 +321,24 @@ static id<MTLRenderPipelineState> pipeline_for(GlmtMetal *m, uint32_t key)
 }
 
 /* The comparison functions and the stencil operations of backend.h are numbered as Metal's. */
-static id<MTLDepthStencilState> depth_state_for(GlmtMetal *m, uint32_t depth, uint32_t stencil)
+static MTLStencilDescriptor *stencil_face(uint32_t stencil)
 {
-    NSNumber *boxed = @((uint64_t)stencil << 8 | depth);
+    MTLStencilDescriptor *face = [MTLStencilDescriptor new];
+
+    face.stencilCompareFunction = (MTLCompareFunction)((stencil >> GLMT_STENCIL_FUNC_SHIFT) & 7);
+    face.stencilFailureOperation = (MTLStencilOperation)((stencil >> GLMT_STENCIL_SFAIL_SHIFT) & 7);
+    face.depthFailureOperation = (MTLStencilOperation)((stencil >> GLMT_STENCIL_ZFAIL_SHIFT) & 7);
+    face.depthStencilPassOperation = (MTLStencilOperation)((stencil >> GLMT_STENCIL_ZPASS_SHIFT) & 7);
+    face.readMask = (stencil >> GLMT_STENCIL_READ_MASK_SHIFT) & 0xff;
+    face.writeMask = (stencil >> GLMT_STENCIL_WRITE_MASK_SHIFT) & 0xff;
+    return face;
+}
+
+/* stencil_back: 0, or the key of back-facing polygons (two-sided stencil); stencil is then the
+ * front's. The keys have 29 bits each and depth 5. */
+static id<MTLDepthStencilState> depth_state_for(GlmtMetal *m, uint32_t depth, uint32_t stencil, uint32_t stencil_back)
+{
+    NSNumber *boxed = @((uint64_t)stencil_back << 34 | (uint64_t)stencil << 5 | (depth & 0x1f));
     id<MTLDepthStencilState> state = m.depthStates[boxed];
     MTLDepthStencilDescriptor *descriptor;
 
@@ -304,14 +349,8 @@ static id<MTLDepthStencilState> depth_state_for(GlmtMetal *m, uint32_t depth, ui
     descriptor.depthWriteEnabled = (depth & GLMT_DEPTH_TEST) && (depth & GLMT_DEPTH_WRITE);
     if (stencil & GLMT_STENCIL_TEST)
     {
-        MTLStencilDescriptor *face = [MTLStencilDescriptor new];
-        face.stencilCompareFunction = (MTLCompareFunction)((stencil >> GLMT_STENCIL_FUNC_SHIFT) & 7);
-        face.stencilFailureOperation = (MTLStencilOperation)((stencil >> GLMT_STENCIL_SFAIL_SHIFT) & 7);
-        face.depthFailureOperation = (MTLStencilOperation)((stencil >> GLMT_STENCIL_ZFAIL_SHIFT) & 7);
-        face.depthStencilPassOperation = (MTLStencilOperation)((stencil >> GLMT_STENCIL_ZPASS_SHIFT) & 7);
-        face.readMask = (stencil >> GLMT_STENCIL_READ_MASK_SHIFT) & 0xff;
-        face.writeMask = (stencil >> GLMT_STENCIL_WRITE_MASK_SHIFT) & 0xff;
-        descriptor.frontFaceStencil = descriptor.backFaceStencil = face;
+        descriptor.frontFaceStencil = stencil_face(stencil);
+        descriptor.backFaceStencil = stencil_back & GLMT_STENCIL_TEST ? stencil_face(stencil_back) : descriptor.frontFaceStencil;
     }
     state = [m.device newDepthStencilStateWithDescriptor:descriptor];
     m.depthStates[boxed] = state;
@@ -511,10 +550,12 @@ static void *metal_surface_create(struct glmt_backend *be, void *layer, int widt
 static void async_pause(GlmtSurface *s);
 
 /* Ends what the surface's frame has so far without showing it. */
+static void end_pass(GlmtSurface *s, BOOL last);
+
 static void abandon_frame(GlmtSurface *s)
 {
-    [s.encoder endEncoding];
-    s.encoder = nil;
+    end_pass(s, NO);
+    s->firstPass = YES;
     /* (async: what is in the surface's texture now is not a whole frame) */
     pthread_mutex_lock(&s->asyncLock);
     if (s.commandBuffer) s->asyncPartial = YES;
@@ -580,6 +621,26 @@ static uint32_t metal_texture_create(struct glmt_backend *be, int width, int hei
     return m.nextTexture;
 }
 
+/* A texture the frame is copied into (metal_copy_frame): one level, and a render target too. */
+static uint32_t metal_texture_create_target(struct glmt_backend *be, int width, int height)
+{
+    GlmtMetal *m = impl_of(be);
+    MTLTextureDescriptor *descriptor =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:(NSUInteger)width
+                                                          height:(NSUInteger)height
+                                                       mipmapped:NO];
+    id<MTLTexture> texture;
+
+    descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    /* (shared, as every texture of metal_texture_create: an upload into it stays possible) */
+    descriptor.storageMode = MTLStorageModeShared;
+    if (!(texture = [m.device newTextureWithDescriptor:descriptor])) return 0;
+    m.nextTexture = m.nextTexture + 1;
+    m.textures[@(m.nextTexture)] = texture;
+    return m.nextTexture;
+}
+
 static void metal_texture_upload(struct glmt_backend *be, uint32_t texture, int level, int x, int y, int width,
                                  int height, const uint8_t *rgba)
 {
@@ -592,10 +653,181 @@ static void metal_texture_upload(struct glmt_backend *be, uint32_t texture, int 
          bytesPerRow:(NSUInteger)width * 4];
 }
 
+static void metal_texture_read(struct glmt_backend *be, uint32_t texture, int level, uint8_t *rgba)
+{
+    id<MTLTexture> t = impl_of(be).textures[@(texture)];
+    NSUInteger width, height;
+
+    if (!t || level < 0 || (NSUInteger)level >= t.mipmapLevelCount) return;
+    width = MAX(t.width >> level, (NSUInteger)1);
+    height = MAX(t.height >> level, (NSUInteger)1);
+    /* The textures are in shared memory and only ever written from this side (replaceRegion), so
+     * there is nothing of the GPU's to wait for. */
+    [t getBytes:rgba bytesPerRow:width * 4 fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:(NSUInteger)level];
+}
+
 static void metal_texture_destroy(struct glmt_backend *be, uint32_t texture)
 {
     /* A command buffer that uses the texture keeps it alive until it is done. */
     [impl_of(be).textures removeObjectForKey:@(texture)];
+}
+
+/* ---- id Tech 4: cube maps and programs ---- */
+
+static id<MTLTexture> new_cube(GlmtMetal *m, int size, int levels)
+{
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                             size:(NSUInteger)size
+                                                                                        mipmapped:NO];
+
+    descriptor.mipmapLevelCount = (NSUInteger)levels;
+    descriptor.usage = MTLTextureUsageShaderRead;
+    descriptor.storageMode = MTLStorageModeShared;
+    return [m.device newTextureWithDescriptor:descriptor];
+}
+
+static uint32_t metal_texture_create_cube(struct glmt_backend *be, int size, int levels)
+{
+    GlmtMetal *m = impl_of(be);
+    id<MTLTexture> texture = new_cube(m, size, levels);
+
+    if (!texture) return 0;
+    m.nextTexture = m.nextTexture + 1;
+    m.textures[@(m.nextTexture)] = texture;
+    return m.nextTexture;
+}
+
+static void metal_texture_upload_cube(struct glmt_backend *be, uint32_t texture, int face, int level, int size,
+                                      const uint8_t *rgba)
+{
+    id<MTLTexture> t = impl_of(be).textures[@(texture)];
+
+    /* OpenGL's faces are in Metal's order (+x, -x, +y, -y, +z, -z), and a face's first row is the
+     * same row in both. */
+    [t replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)size, (NSUInteger)size)
+         mipmapLevel:(NSUInteger)level
+               slice:(NSUInteger)face
+           withBytes:rgba
+         bytesPerRow:(NSUInteger)size * 4
+       bytesPerImage:(NSUInteger)size * (NSUInteger)size * 4];
+}
+
+/* A function from Metal Shading Language text that follows glmt_arb_msl_prelude. The position's
+ * invariance is kept: a surface is drawn by several functions and has to land on one depth. */
+static id<MTLFunction> compile_function(GlmtMetal *m, const char *source, const char *function)
+{
+    NSString *text = [NSString stringWithFormat:@"%s%s", glmt_arb_msl_prelude, source];
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    NSError *error = nil;
+    id<MTLLibrary> library;
+    id<MTLFunction> f = nil;
+
+    options.preserveInvariance = YES;
+    if ((library = [m.device newLibraryWithSource:text options:options error:&error])) f = [library newFunctionWithName:@(function)];
+    if (!f) glmt_log("glmt: Metal does not take the function %s: %s", function, error ? error.localizedDescription.UTF8String : "it is not in the text");
+    return f;
+}
+
+static uint32_t metal_program_create(struct glmt_backend *be, int fragment, const char *source, const char *function)
+{
+    GlmtMetal *m = impl_of(be);
+    id<MTLFunction> f = compile_function(m, source, function);
+
+    if (!f) return 0;
+    m.nextProgram = m.nextProgram + 1;
+    m.programs[@(m.nextProgram)] = f;
+    return m.nextProgram;
+}
+
+static void metal_program_destroy(struct glmt_backend *be, uint32_t program)
+{
+    /* (ids are not used again: a pipeline made with the function stays in the table, unreachable) */
+    [impl_of(be).programs removeObjectForKey:@(program)];
+}
+
+/* What makes a pipeline of two programs. */
+struct program_key
+{
+    uint32_t vertex, fragment, pipeline;
+    uint8_t format[GLMT_PROGRAM_ATTRIBS];
+    uint16_t stride[GLMT_PROGRAM_ATTRIBS];
+};
+
+static id<MTLRenderPipelineState> program_pipeline_for(GlmtMetal *m, const struct glmt_cmd_draw_program *d)
+{
+    static const MTLVertexFormat formats[] = {
+        MTLVertexFormatInvalid, MTLVertexFormatFloat, MTLVertexFormatFloat2, MTLVertexFormatFloat3,
+        MTLVertexFormatFloat4,  MTLVertexFormatUChar4Normalized, MTLVertexFormatUChar4,
+    };
+    struct program_key key;
+    NSData *boxed;
+    id state;
+    MTLRenderPipelineDescriptor *descriptor;
+    MTLRenderPipelineColorAttachmentDescriptor *color;
+    MTLVertexDescriptor *layout;
+    id<MTLFunction> vertex, fragment;
+    NSError *error = nil;
+
+    memset(&key, 0, sizeof(key));
+    key.vertex = d->vertex_program;
+    key.fragment = d->fragment_program;
+    key.pipeline = d->pipeline;
+    for (int i = 0; i < GLMT_PROGRAM_ATTRIBS; i++)
+    {
+        key.format[i] = d->attrib[i].format;
+        key.stride[i] = d->attrib[i].stride;
+    }
+    boxed = [NSData dataWithBytes:&key length:sizeof(key)];
+    if ((state = m.programPipelines[boxed])) return state == [NSNull null] ? nil : state;
+
+    vertex = m.programs[@(d->vertex_program)];
+    if (d->fragment_program) fragment = m.programs[@(d->fragment_program)];
+    else
+    {
+        /* a vertex program without a fragment program: the color as the vertex function left it */
+        if (!m.fixedFragment)
+            m.fixedFragment = compile_function(m, "fragment float4 glmt_fixed_fragment(glmt_fin in [[stage_in]])\n{\n    return in.c0;\n}\n",
+                                               "glmt_fixed_fragment");
+        fragment = m.fixedFragment;
+    }
+    layout = [MTLVertexDescriptor vertexDescriptor];
+    for (NSUInteger i = 0; i < GLMT_PROGRAM_ATTRIBS; i++)
+    {
+        if (d->attrib[i].format == GLMT_ATTRIB_NONE || d->attrib[i].format > GLMT_ATTRIB_UBYTE4) continue;
+        layout.attributes[i].format = formats[d->attrib[i].format];
+        layout.attributes[i].bufferIndex = i;
+        layout.attributes[i].offset = 0;
+        /* stride 0: one value for every vertex */
+        layout.layouts[i].stride = d->attrib[i].stride ? d->attrib[i].stride : 16;
+        layout.layouts[i].stepFunction = d->attrib[i].stride ? MTLVertexStepFunctionPerVertex : MTLVertexStepFunctionConstant;
+        layout.layouts[i].stepRate = d->attrib[i].stride ? 1 : 0;
+    }
+    if (vertex && fragment)
+    {
+        descriptor = [MTLRenderPipelineDescriptor new];
+        descriptor.vertexFunction = vertex;
+        descriptor.fragmentFunction = fragment;
+        descriptor.vertexDescriptor = layout;
+        descriptor.depthAttachmentPixelFormat = DEPTH_FORMAT;
+        descriptor.stencilAttachmentPixelFormat = DEPTH_FORMAT;
+        color = descriptor.colorAttachments[0];
+        color.pixelFormat = COLOR_FORMAT;
+        color.writeMask = write_mask((d->pipeline >> GLMT_PIPE_MASK_SHIFT) & 0xf);
+        if (d->pipeline & GLMT_PIPE_BLEND)
+        {
+            color.blendingEnabled = YES;
+            color.sourceRGBBlendFactor = color.sourceAlphaBlendFactor = blend_factor((d->pipeline >> GLMT_PIPE_SRC_SHIFT) & 0xf);
+            color.destinationRGBBlendFactor = color.destinationAlphaBlendFactor = blend_factor((d->pipeline >> GLMT_PIPE_DST_SHIFT) & 0xf);
+        }
+        state = [m.device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+    }
+    if (!state)
+        glmt_log("glmt: no pipeline for programs %u and %u: %s", d->vertex_program, d->fragment_program,
+                 error ? error.localizedDescription.UTF8String : "a function is missing");
+    else GLMT_DEBUG("glmt: a pipeline of programs %u and %u made (%lu so far)", d->vertex_program, d->fragment_program,
+                    (unsigned long)m.programPipelines.count + 1);
+    m.programPipelines[boxed] = state ?: [NSNull null];
+    return state;
 }
 
 /* ---- arena ---- */
@@ -627,11 +859,40 @@ static id<MTLTexture> frame_target(GlmtSurface *s)
     return s.target = s.offscreen;
 }
 
+/* Ends the surface's open render pass, if there is one. `last`: the frame is over.
+ *
+ * A frame of id Tech 4 begins with a clear of depth and stencil, so what the frame before left in
+ * them is read by nobody: at 3840x2160 that is 41 MB written out at every frame's end for
+ * nothing. So when a frame itself began with that clear, its last pass does not keep depth and
+ * stencil, on the guess that the next frame begins the same way; should it not, its first pass
+ * clears them instead of loading what is not there (frame_encoder). A pass that ends in the
+ * middle of a frame (a copy of the frame, a read-back) keeps everything. */
+static void end_pass(GlmtSurface *s, BOOL last)
+{
+    BOOL discard = NO;
+
+    if (s.encoder)
+    {
+        if (s->lazyStore)
+        {
+            discard = last && s->frameClearedDS;
+            [s.encoder setDepthStoreAction:discard ? MTLStoreActionDontCare : MTLStoreActionStore];
+            [s.encoder setStencilStoreAction:discard ? MTLStoreActionDontCare : MTLStoreActionStore];
+        }
+        [s.encoder endEncoding];
+        s.encoder = nil;
+    }
+    /* (a frame whose last pass had ended before the swap kept everything) */
+    if (last) s->discardedDS = discard;
+}
+
 /* The render pass of the surface's frame, begun if there is none. nil if there is nothing to draw
  * to. */
 static id<MTLRenderCommandEncoder> frame_encoder(GlmtMetal *m, GlmtSurface *s)
 {
     MTLRenderPassDescriptor *pass;
+    const char *keep;
+    BOOL lazy, lost;
 
     if (s.encoder) return s.encoder;
     if (!frame_target(s) || !s.depthStencil) return nil;
@@ -644,15 +905,27 @@ static id<MTLRenderCommandEncoder> frame_encoder(GlmtMetal *m, GlmtSurface *s)
     pass.colorAttachments[0].loadAction = s.colorDrawn && !(s.pendingClear & GLMT_CLEAR_COLOR) ? MTLLoadActionLoad : MTLLoadActionClear;
     pass.colorAttachments[0].clearColor = s.pendingClear & GLMT_CLEAR_COLOR ? s.clearColor : MTLClearColorMake(0, 0, 0, 1);
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    /* Depth and stencil keep their contents from frame to frame, as OpenGL's do. */
+    /* Depth and stencil keep their contents from frame to frame, as OpenGL's do (but see
+     * end_pass: id Tech 4's are not kept over a frame's end when the frame began by clearing them,
+     * and a first pass that would load what was not kept clears instead). */
+    /* (kept unless GLMT_KEEP_DEPTH=0 says otherwise: not storing them measured no gain in the
+     * game on 2026-11-23, 2.22 against 2.13 ms of GPU time, and one Steam session starts several
+     * games, so the default must not hang on a session's environment) */
+    keep = getenv("GLMT_KEEP_DEPTH");
+    lazy = glmt_has(GLMT_FEATURE_IDTECH4) && keep && keep[0] == '0';
+    lost = lazy && s->firstPass && s->discardedDS;
+    if (s->firstPass)
+        s->frameClearedDS = (s.pendingClear & GLMT_CLEAR_DEPTH) && (s.pendingClear & GLMT_CLEAR_STENCIL);
+    s->firstPass = NO;
+    s->lazyStore = lazy;
     pass.depthAttachment.texture = s.depthStencil;
-    pass.depthAttachment.loadAction = (s.pendingClear & GLMT_CLEAR_DEPTH) ? MTLLoadActionClear : MTLLoadActionLoad;
-    pass.depthAttachment.clearDepth = s.clearDepth;
-    pass.depthAttachment.storeAction = MTLStoreActionStore;
+    pass.depthAttachment.loadAction = (s.pendingClear & GLMT_CLEAR_DEPTH) || lost ? MTLLoadActionClear : MTLLoadActionLoad;
+    pass.depthAttachment.clearDepth = s.pendingClear & GLMT_CLEAR_DEPTH ? s.clearDepth : 1.0;
+    pass.depthAttachment.storeAction = lazy ? MTLStoreActionUnknown : MTLStoreActionStore;
     pass.stencilAttachment.texture = s.depthStencil;
-    pass.stencilAttachment.loadAction = (s.pendingClear & GLMT_CLEAR_STENCIL) ? MTLLoadActionClear : MTLLoadActionLoad;
-    pass.stencilAttachment.clearStencil = s.clearStencil;
-    pass.stencilAttachment.storeAction = MTLStoreActionStore;
+    pass.stencilAttachment.loadAction = (s.pendingClear & GLMT_CLEAR_STENCIL) || lost ? MTLLoadActionClear : MTLLoadActionLoad;
+    pass.stencilAttachment.clearStencil = s.pendingClear & GLMT_CLEAR_STENCIL ? s.clearStencil : 0;
+    pass.stencilAttachment.storeAction = lazy ? MTLStoreActionUnknown : MTLStoreActionStore;
     s.pendingClear = 0;
     s.colorDrawn = YES;
     s->bound.valid = false;
@@ -754,7 +1027,12 @@ static void draw_clear(GlmtMetal *m, GlmtSurface *s, const struct glmt_cmd_clear
 
 static void encode_clear(GlmtMetal *m, GlmtSurface *s, const struct glmt_cmd_clear *clear)
 {
-    bool whole = !clear->scissor_on && (!(clear->mask & GLMT_CLEAR_COLOR) || clear->color_mask == 0xf) &&
+    /* (a scissor that covers the surface limits nothing: id Tech 4 keeps the scissor test on and
+     * clears with the whole view as its rectangle) */
+    bool unlimited = !clear->scissor_on ||
+                     (glmt_has(GLMT_FEATURE_IDTECH4) && clear->scissor[0] <= 0 && clear->scissor[1] <= 0 &&
+                      clear->scissor[0] + clear->scissor[2] >= s.width && clear->scissor[1] + clear->scissor[3] >= s.height);
+    bool whole = unlimited && (!(clear->mask & GLMT_CLEAR_COLOR) || clear->color_mask == 0xf) &&
                  (!(clear->mask & GLMT_CLEAR_STENCIL) || clear->stencil_mask == 0xff);
 
     if (s.encoder || !whole)
@@ -798,16 +1076,19 @@ static void encode_draw(GlmtMetal *m, GlmtSurface *s, const struct glmt_cmd_draw
         [e setRenderPipelineState:pipeline];
         b->pipeline = d->pipeline;
     }
-    if (all || b->depth != d->depth || b->stencil != d->stencil)
+    if (all || b->depth != d->depth || b->stencil != d->stencil || b->stencil_back != d->stencil_back)
     {
-        [e setDepthStencilState:depth_state_for(m, d->depth, d->stencil)];
+        [e setDepthStencilState:depth_state_for(m, d->depth, d->stencil, d->stencil_back)];
         b->depth = d->depth;
         b->stencil = d->stencil;
+        b->stencil_back = d->stencil_back;
     }
-    if (all || b->stencil_ref != d->stencil_ref)
+    if (all || b->stencil_ref != d->stencil_ref || b->stencil_back_ref != d->stencil_back_ref)
     {
-        [e setStencilReferenceValue:d->stencil_ref];
+        [e setStencilFrontReferenceValue:d->stencil_ref
+                      backReferenceValue:d->stencil_back ? d->stencil_back_ref : d->stencil_ref];
         b->stencil_ref = d->stencil_ref;
+        b->stencil_back_ref = d->stencil_back_ref;
     }
     if (all || b->raster != d->raster || b->bias_factor != d->depth_bias_factor || b->bias_units != d->depth_bias_units)
     {
@@ -893,6 +1174,79 @@ static void encode_draw(GlmtMetal *m, GlmtSurface *s, const struct glmt_cmd_draw
     else [e drawPrimitives:primitives[d->primitive] vertexStart:0 vertexCount:d->vertex_count];
 }
 
+/* id Tech 4's draw. Everything is set anew for each one in this first form, and what the encoder
+ * has bound is forgotten afterwards, so that a fixed-function draw after it sets its own again. */
+static void encode_draw_program(GlmtMetal *m, GlmtSurface *s, const struct glmt_cmd_draw_program *d)
+{
+    const int32_t whole[4] = {0, 0, s.width, s.height};
+    id<MTLRenderCommandEncoder> e;
+    id<MTLRenderPipelineState> pipeline;
+    id<MTLBuffer> arena = m.arena;
+    MTLScissorRect rect;
+
+    if (!d->vertex_count || !d->index_count || d->index_offset == GLMT_NO_OFFSET) return;
+    if ((d->raster & GLMT_RASTER_CULL_FRONT) && (d->raster & GLMT_RASTER_CULL_BACK)) return;
+    if (!flipped_rect(s, d->raster & GLMT_RASTER_SCISSOR ? d->scissor : whole, &rect)) return;
+    if (!(pipeline = program_pipeline_for(m, d)) || !(e = frame_encoder(m, s))) return;
+
+    [e setRenderPipelineState:pipeline];
+    [e setDepthStencilState:depth_state_for(m, d->depth, d->stencil, d->stencil_back)];
+    [e setStencilFrontReferenceValue:d->stencil_ref backReferenceValue:d->stencil_back ? d->stencil_back_ref : d->stencil_ref];
+    [e setCullMode:d->raster & GLMT_RASTER_CULL_BACK ? MTLCullModeBack
+                   : d->raster & GLMT_RASTER_CULL_FRONT ? MTLCullModeFront
+                                                        : MTLCullModeNone];
+    [e setFrontFacingWinding:d->raster & GLMT_RASTER_FRONT_CW ? MTLWindingClockwise : MTLWindingCounterClockwise];
+    [e setTriangleFillMode:d->raster & GLMT_RASTER_LINES ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+    if (d->raster & GLMT_RASTER_DEPTH_BIAS) [e setDepthBias:d->depth_bias_units slopeScale:d->depth_bias_factor clamp:0];
+    else [e setDepthBias:0 slopeScale:0 clamp:0];
+    [e setViewport:(MTLViewport){d->viewport[0], (double)s.height - ((double)d->viewport[1] + d->viewport[3]),
+                                 d->viewport[2], d->viewport[3], d->depth_range[0], d->depth_range[1]}];
+    [e setScissorRect:rect];
+
+    for (NSUInteger i = 0; i < GLMT_PROGRAM_ATTRIBS; i++)
+        if (d->attrib[i].format != GLMT_ATTRIB_NONE) [e setVertexBuffer:arena offset:d->attrib[i].offset atIndex:i];
+    /* (a function declares its parameter buffer whether it has parameters or not) */
+    if (d->vertex_params != GLMT_NO_OFFSET) [e setVertexBuffer:arena offset:d->vertex_params atIndex:GLMT_ARB_VERTEX_PARAM_BUFFER];
+    else [e setVertexBuffer:m.constants offset:0 atIndex:GLMT_ARB_VERTEX_PARAM_BUFFER];
+    if (d->fragment_program)
+    {
+        if (d->fragment_params != GLMT_NO_OFFSET) [e setFragmentBuffer:arena offset:d->fragment_params atIndex:GLMT_ARB_FRAGMENT_PARAM_BUFFER];
+        else [e setFragmentBuffer:m.constants offset:0 atIndex:GLMT_ARB_FRAGMENT_PARAM_BUFFER];
+        for (NSUInteger unit = 0; unit < GLMT_PROGRAM_TEXTURES; unit++)
+        {
+            id<MTLTexture> texture = d->texture[unit] ? m.textures[@(d->texture[unit])] : nil;
+
+            if (!texture)
+            {
+                if (d->target[unit] == GLMT_TARGET_CUBE)
+                {
+                    if (!m.whiteCube)
+                    {
+                        static const uint8_t white[4] = {255, 255, 255, 255};
+                        m.whiteCube = new_cube(m, 1, 1);
+                        for (NSUInteger face = 0; face < 6; face++)
+                            [m.whiteCube replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 slice:face withBytes:white bytesPerRow:4 bytesPerImage:4];
+                    }
+                    texture = m.whiteCube;
+                }
+                else texture = m.whiteTexture;
+            }
+            [e setFragmentTexture:texture atIndex:unit];
+            [e setFragmentSamplerState:sampler_for(m, d->sampler[unit]) atIndex:unit];
+        }
+    }
+    s->bound.valid = false;
+
+    [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                  indexCount:d->index_count
+                   indexType:MTLIndexTypeUInt32
+                 indexBuffer:arena
+           indexBufferOffset:d->index_offset
+               instanceCount:1
+                  baseVertex:d->base_vertex
+                baseInstance:0];
+}
+
 static void metal_submit(struct glmt_backend *be, void *surface, const void *packets, uint32_t bytes)
 {
     GlmtMetal *m = impl_of(be);
@@ -908,10 +1262,70 @@ static void metal_submit(struct glmt_backend *be, void *surface, const void *pac
             {
             case GLMT_CMD_CLEAR: encode_clear(m, s, (const struct glmt_cmd_clear *)cmd); break;
             case GLMT_CMD_DRAW: encode_draw(m, s, (const struct glmt_cmd_draw *)cmd); break;
+            case GLMT_CMD_DRAW_PROGRAM: encode_draw_program(m, s, (const struct glmt_cmd_draw_program *)cmd); break;
             default: break;
             }
             p += cmd->size;
         }
+    }
+}
+
+/* The frame so far into a texture, on the GPU: the frame's render pass ends, a small pass draws
+ * the rectangle into the texture with its rows turned (shaders.metal, glmt_copy_fragment), and
+ * the frame goes on in a new pass on the same command buffer. Nothing is waited for. */
+struct copy_uniforms
+{
+    int32_t place[4];
+    int32_t size[4];
+};
+
+static void metal_copy_frame(struct glmt_backend *be, void *surface, uint32_t texture, int xoffset, int yoffset, int x, int y,
+                             int width, int height, int clear)
+{
+    GlmtMetal *m = impl_of(be);
+    GlmtSurface *s = (__bridge GlmtSurface *)surface;
+    id<MTLTexture> t = m.textures[@(texture)];
+    struct copy_uniforms uniforms = {.place = {xoffset, yoffset, x, y}, .size = {s.height, 0, 0, 0}};
+
+    if (!t || width <= 0 || height <= 0) return;
+    @autoreleasepool
+    {
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        id<MTLRenderCommandEncoder> e;
+
+        /* a clear nothing was drawn after still has to be in the picture */
+        if (!s.encoder && s.pendingClear) frame_encoder(m, s);
+        if (!frame_target(s)) return;
+        if (!m.frameCopyPipeline)
+        {
+            MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
+            NSError *error = nil;
+
+            descriptor.vertexFunction = [m.library newFunctionWithName:@"glmt_copy_vertex"];
+            descriptor.fragmentFunction = [m.library newFunctionWithName:@"glmt_copy_fragment"];
+            descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            if (!(m.frameCopyPipeline = [m.device newRenderPipelineStateWithDescriptor:descriptor error:&error]))
+            {
+                GLMT_LOG_ONCE("glmt: no pipeline for a copy of the frame: %s", error.localizedDescription.UTF8String);
+                return;
+            }
+        }
+        end_pass(s, NO);
+
+        pass.colorAttachments[0].texture = t;
+        pass.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        e = [frame_command_buffer(m, s) renderCommandEncoderWithDescriptor:pass];
+        [e setRenderPipelineState:m.frameCopyPipeline];
+        [e setCullMode:MTLCullModeNone];
+        [e setViewport:(MTLViewport){xoffset, yoffset, width, height, 0, 1}];
+        [e setScissorRect:(MTLScissorRect){(NSUInteger)xoffset, (NSUInteger)yoffset, (NSUInteger)width, (NSUInteger)height}];
+        [e setFragmentTexture:s.target atIndex:0];
+        [e setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+        /* (the frame's next draw opens its pass again, loading what is there, and sets all its state) */
     }
 }
 
@@ -936,8 +1350,7 @@ static void metal_read_pixels(struct glmt_backend *be, void *surface, int x, int
         /* a clear nothing was drawn after still has to be in the picture */
         if (!s.encoder && s.pendingClear) frame_encoder(m, s);
         if (!frame_target(s) || !flipped_rect(s, wanted, &rect)) return;
-        [s.encoder endEncoding];
-        s.encoder = nil;
+        end_pass(s, NO);
         if (!(buffer = [m.device newBufferWithLength:rect.width * rect.height * 4 options:MTLResourceStorageModeShared])) return;
 
         blit = [frame_command_buffer(m, s) blitCommandEncoder];
@@ -1198,6 +1611,10 @@ static void *async_main(void *arg)
 {
     GlmtSurface *s = CFBridgingRelease(arg);
     uint64_t shown = 0;
+    /* (by the program for now: Quake Live keeps what it is played on until this is measured
+     * there. GLMT_ONE_ON_ITS_WAY=0 or 1 says otherwise.) */
+    const char *one_env = getenv("GLMT_ONE_ON_ITS_WAY");
+    bool one_on_its_way = one_env && *one_env ? one_env[0] == '1' : glmt_has(GLMT_FEATURE_IDTECH4);
 
     pthread_setname_np("glmt present");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -1228,6 +1645,23 @@ static void *async_main(void *arg)
             {
                 s.layer.displaySyncEnabled = NO;
                 s.displaySync = 0;
+            }
+            /* While the window is composited (a banner, the Dock or the menu bar over a
+             * full-screen Space; any window that is not full screen), macOS shows the frames at
+             * the display's refresh rate, and with three of them queued each is three refreshes
+             * old when it comes on: 50 ms on a 60 Hz display (measured 2026-11-23, Quake 4). So
+             * then one frame is on its way at a time, and the newest goes next. At most 100 ms
+             * of waiting for a report that does not come. */
+            if (one_on_its_way)
+            {
+                for (int waited = 0; waited < 200; waited++)
+                {
+                    BOOL wait;
+
+                    @synchronized(s) { wait = s->asyncComposited && s->asyncOnWay > 0; }
+                    if (!wait) break;
+                    usleep(500);
+                }
             }
             asked = CACurrentMediaTime();
             drawable = [s.layer nextDrawable];
@@ -1264,14 +1698,40 @@ static void *async_main(void *arg)
             [drawable addPresentedHandler:^(id<MTLDrawable> flipped) {
               @synchronized(surface)
               {
+                  if (surface->asyncOnWay > 0) surface->asyncOnWay--;
                   /* 0 for a frame that was never on the display */
                   if (flipped.presentedTime > 0.0)
                   {
+                      double took = flipped.presentedTime - swapped;
+
                       surface.lastVblank = flipped.presentedTime;
                       count_flip(surface, 't', swapped, flipped.presentedTime, 0.0, texture_id, 0.0);
+                      /* Composited or direct: three slow flips in a row say composited, twelve
+                       * fast ones in a row say direct again (a composited frame shown alone can
+                       * be quick now and then; twelve in a row, 48 ms at 250 frames a second,
+                       * cannot). */
+                      if (took > 0.015)
+                      {
+                          surface->asyncFastFlips = 0;
+                          if (++surface->asyncSlowFlips >= 3 && !surface->asyncComposited)
+                          {
+                              surface->asyncComposited = YES;
+                              trace_line("C 1 %.6f\n", flipped.presentedTime);
+                          }
+                      }
+                      else if (took < 0.010)
+                      {
+                          surface->asyncSlowFlips = 0;
+                          if (++surface->asyncFastFlips >= 12 && surface->asyncComposited)
+                          {
+                              surface->asyncComposited = NO;
+                              trace_line("C 0 %.6f\n", flipped.presentedTime);
+                          }
+                      }
                   }
               }
             }];
+            @synchronized(s) { s->asyncOnWay++; }
             [buffer presentDrawable:drawable];
             [buffer commit];
             pthread_mutex_unlock(&s->asyncLock);
@@ -1350,8 +1810,8 @@ static void metal_present(struct glmt_backend *be, void *surface, int interval)
         if (s.layer) trace_line("S %.6f %d %d\n", now, interval, (int)present_mode());
         /* A frame that only cleared still shows its clear. */
         if (!s.encoder && s.pendingClear) frame_encoder(m, s);
-        [s.encoder endEncoding];
-        s.encoder = nil;
+        end_pass(s, YES);
+        s->firstPass = YES;
 
         /* the time between two swaps, smoothed, without the pauses of a map load */
         if (s.lastSwap > 0.0 && now - s.lastSwap < 0.1)
@@ -1376,8 +1836,23 @@ static void metal_present(struct glmt_backend *be, void *surface, int interval)
         [m.frameArenas removeAllObjects];
         if (s.commandBuffer)
         {
+            /* (weak: the surface holds the command buffer, which holds this block) */
+            __weak GlmtSurface *weak_surface = s;
+
             [s.commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+              double gpu = buffer.GPUEndTime - buffer.GPUStartTime;
+              GlmtSurface *live = weak_surface;
+
               @synchronized(freeArenas) { [freeArenas addObjectsFromArray:arenas]; }
+              if (live && gpu > 0.0)
+              {
+                  @synchronized(live)
+                  {
+                      live->gpuSum += gpu;
+                      if (gpu > live->gpuWorst) live->gpuWorst = gpu;
+                      live->gpuCount++;
+                  }
+              }
             }];
         }
         else
@@ -1417,6 +1892,8 @@ static void metal_frame_note(struct glmt_backend *be, void *surface, char *note,
     uint32_t n, phase[10], phases;
     double vsync = 0.0, period = 0.0, phase_cos, phase_sin;
     uint64_t late, shown, dropped;
+    double gpu_sum, gpu_worst;
+    uint32_t gpu_count;
 
     if (!s.layer) return;
     trace_flush();
@@ -1433,11 +1910,21 @@ static void metal_frame_note(struct glmt_backend *be, void *surface, char *note,
         phase_cos = s->phaseCos;
         phase_sin = s->phaseSin;
         phases = s->phaseCount;
+        gpu_sum = s->gpuSum;
+        gpu_worst = s->gpuWorst;
+        gpu_count = s->gpuCount;
+        s->gpuSum = s->gpuWorst = 0.0;
+        s->gpuCount = 0;
         s->flipCount = s->phaseCount = 0;
         s->phaseCos = s->phaseSin = 0.0;
         memset(s->flipPhase, 0, sizeof(s->flipPhase));
     }
     snprintf(note, size, "; shown %llu, dropped %llu", (unsigned long long)shown, (unsigned long long)dropped);
+    /* (id Tech 4 only, so that no other game's log changes) the GPU's time for a frame's last
+     * command buffer: with every frame shown it tells how far the GPU is from the frame's 4 ms */
+    if (glmt_has(GLMT_FEATURE_IDTECH4) && gpu_count)
+        snprintf(note + strlen(note), size - strlen(note), "; GPU ms mean %.2f, worst %.2f", gpu_sum / gpu_count * 1000.0,
+                 gpu_worst * 1000.0);
     if (present_mode() == PRESENT_MAILBOX)
         snprintf(note + strlen(note), size - strlen(note), ", %llu a refresh late, lead %.1f ms", (unsigned long long)late,
                  present_lead(s) * 1000.0);
@@ -1488,6 +1975,8 @@ struct glmt_backend *glmt_backend_metal_create(void)
     }
     m.queue = [m.device newCommandQueue];
     m.textures = [NSMutableDictionary new];
+    m.programs = [NSMutableDictionary new];
+    m.programPipelines = [NSMutableDictionary new];
     m.pipelines = [NSMutableDictionary new];
     m.depthStates = [NSMutableDictionary new];
     m.samplers = [NSMutableDictionary new];
@@ -1499,7 +1988,19 @@ struct glmt_backend *glmt_backend_metal_create(void)
 
     /* One vertex and one fragment function: Metal compiles the source here and keeps the result in
      * its own on-disk cache, so only the first start of a build pays for it. */
-    m.library = [m.device newLibraryWithSource:@(glmt_shader_source) options:[MTLCompileOptions new] error:&error];
+    {
+        /* id Tech 4 draws a surface by the fixed-function vertex function (depth) and again by a
+         * translated program where depth is EQUAL: both positions are then invariant, and the same
+         * product of the same matrix and vertex (compile_function, arbprog.c). Every other game gets
+         * the source and the options it always had. */
+        bool invariant = glmt_has(GLMT_FEATURE_IDTECH4);
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        NSString *source = invariant ? [@"#define GLMT_INVARIANT , invariant\n" stringByAppendingString:@(glmt_shader_source)]
+                                     : @(glmt_shader_source);
+
+        if (invariant) options.preserveInvariance = YES;
+        m.library = [m.device newLibraryWithSource:source options:options error:&error];
+    }
     if (!m.library)
     {
         glmt_log("glmt: the shaders do not compile: %s", error.localizedDescription.UTF8String);
@@ -1552,11 +2053,18 @@ struct glmt_backend *glmt_backend_metal_create(void)
     mb->base.texture_create = metal_texture_create;
     mb->base.texture_upload = metal_texture_upload;
     mb->base.texture_destroy = metal_texture_destroy;
+    mb->base.texture_read = metal_texture_read;
     mb->base.arena_alloc = metal_arena_alloc;
     mb->base.arena_next = metal_arena_next;
     mb->base.submit = metal_submit;
     mb->base.read_pixels = metal_read_pixels;
     mb->base.present = metal_present;
     mb->base.frame_note = metal_frame_note;
+    mb->base.texture_create_cube = metal_texture_create_cube;
+    mb->base.texture_upload_cube = metal_texture_upload_cube;
+    mb->base.program_create = metal_program_create;
+    mb->base.program_destroy = metal_program_destroy;
+    mb->base.texture_create_target = metal_texture_create_target;
+    mb->base.copy_frame = metal_copy_frame;
     return &mb->base;
 }

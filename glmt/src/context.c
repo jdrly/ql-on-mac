@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "api.h"
 #include "internal.h"
@@ -17,6 +18,22 @@ static int stats_interval; /* frames between two lines of GLMT_STATS, 0: none */
 bool glmt_debug;
 bool glmt_trace;
 bool glmt_profile;
+bool glmt_call_hash;
+static char shot_prefix[480]; /* GLMT_SHOT: where a frame is written on request, "": nowhere */
+static uint64_t shot_trace; /* the frame GLMT_SHOT's <prefix>.trace asked to have traced, 0: none */
+
+void glmt_hash_call(struct glmt_context *c, const char *name, const void *data, size_t bytes)
+{
+    uint64_t h = c->call_hash ? c->call_hash : 0xcbf29ce484222325ull; /* FNV-1a */
+
+    if (name)
+    {
+        for (; *name; name++) h = (h ^ (uint8_t)*name) * 0x100000001b3ull;
+        c->hashed_calls++;
+    }
+    for (size_t i = 0; i < bytes; i++) h = (h ^ ((const uint8_t *)data)[i]) * 0x100000001b3ull;
+    c->call_hash = h;
+}
 /* GLMT_TRACE="30 300 3000": the frames whose entry points are logged by name, counted from 1 */
 static uint64_t trace_frames[8];
 static int trace_count;
@@ -96,12 +113,15 @@ static const struct
 {
     const char *name;
     void *address;
+    uint32_t feature; /* 0: for every game. Else a GLMT_FEATURE_* the game must have */
 } implemented[] = {
-#define GL_IMPL(ret, name, params) {#name, (void *)glmt_##name},
+#define GL_IMPL(ret, name, params) {#name, (void *)glmt_##name, 0},
+#define GL_GAME(feature, ret, name, params) {#name, (void *)glmt_##name, feature},
 #include "gl_impl.inc"
 #undef GL_IMPL
+#undef GL_GAME
 }, stubbed[] = {
-#define GL_CORE(name) {#name, (void *)stub_##name},
+#define GL_CORE(name) {#name, (void *)stub_##name, 0},
 #include "gl_core.inc"
 #undef GL_CORE
 };
@@ -109,7 +129,11 @@ static const struct
 void *glmt_get_proc_address(const char *name)
 {
     for (size_t i = 0; i < sizeof(implemented) / sizeof(implemented[0]); i++)
-        if (!strcmp(implemented[i].name, name)) return implemented[i].address;
+        if (!strcmp(implemented[i].name, name))
+        {
+            if (!implemented[i].feature || glmt_has(implemented[i].feature)) return implemented[i].address;
+            break; /* not this game's: an OpenGL 1.1 name still has its stub, anything else nothing */
+        }
     for (size_t i = 0; i < sizeof(stubbed) / sizeof(stubbed[0]); i++)
         if (!strcmp(stubbed[i].name, name)) return stubbed[i].address;
     return NULL;
@@ -137,16 +161,46 @@ static void log_stub_calls(void)
 
 void glmt_set_backend(struct glmt_backend *be) { backend = be; }
 
+/* GLMT_LOG's file. "%p" in it is the program's name, lower case and without ".exe": one Steam
+ * session starts several games with one environment, and each gets a log of its own that way
+ * (quakelive_steam, quake4). Without "%p" the name is taken as it is. */
+static const char *glmt_log_path(const char *value)
+{
+    static char path[1024];
+    const char *mark = strstr(value, "%p"), *name = glmt_program_file();
+    size_t before, used;
+
+    if (!mark) return value;
+    before = (size_t)(mark - value);
+    if (before >= sizeof(path) - 1) return value;
+    memcpy(path, value, before);
+    used = before;
+    for (size_t i = 0; name[i] && used < sizeof(path) - 1; i++)
+    {
+        if (!strcmp(name + i, ".exe") || !strcmp(name + i, ".EXE")) break;
+        path[used++] = name[i] >= 'A' && name[i] <= 'Z' ? (char)(name[i] + 32) : name[i];
+    }
+    if (used == before) used += (size_t)snprintf(path + used, sizeof(path) - used, "program");
+    snprintf(path + used, sizeof(path) - used, "%s", mark + 2);
+    return path;
+}
+
 int glmt_init(const struct glmt_host *host)
 {
     const char *value;
 
     if (host && host->abi_version != GLMT_ABI_VERSION) return -1;
     host_log = host ? host->log : NULL;
-    if (!host_log && !log_file && (value = getenv("GLMT_LOG")) && *value) log_file = fopen(value, "a");
+    if (!host_log && !log_file && (value = getenv("GLMT_LOG")) && *value) log_file = fopen(glmt_log_path(value), "a");
     if ((value = getenv("GLMT_STATS"))) stats_interval = atoi(value);
     glmt_debug = (value = getenv("GLMT_DEBUG")) && *value && strcmp(value, "0");
     glmt_profile = (value = getenv("GLMT_PROFILE")) && *value && strcmp(value, "0");
+    glmt_call_hash = (value = getenv("GLMT_CALL_HASH")) && *value && strcmp(value, "0");
+    if ((value = getenv("GLMT_SHOT")) && *value)
+    {
+        glmt_shot_prefix(value);
+        glmt_log("glmt: GLMT_SHOT: a frame goes to %s-<frame>.bmp when %s.now exists", value, value);
+    }
     if (glmt_profile && !stats_interval) stats_interval = 1000;
     if ((value = getenv("GLMT_TRACE")))
     {
@@ -158,6 +212,9 @@ int glmt_init(const struct glmt_host *host)
         glmt_trace = traced(1);
     }
 
+    /* Before the backend: what it compiles at its creation depends on the game (the position's
+     * invariance for id Tech 4). */
+    glmt_game_select();
     if (!backend)
     {
         /* GLMT_BACKEND=null draws nothing: the frame rate with it is what the game, FEX and Wine's
@@ -172,6 +229,7 @@ int glmt_init(const struct glmt_host *host)
         }
     }
     glmt_log("glmt: %s backend, ABI %d%s", backend->name, GLMT_ABI_VERSION, glmt_debug ? ", debug" : "");
+    glmt_game_select();
     GLMT_DEBUG("glmt: extensions: %s", glmt_extensions());
     return 0;
 }
@@ -208,6 +266,8 @@ void glmt_flush_packets(struct glmt_context *c)
         {
             double ms = (glmt_now() - start) * 1000.0;
             if (ms > c->stats.worst_submit_ms) c->stats.worst_submit_ms = ms;
+            c->stats.frame_submit_ms += ms;
+            c->stats.window_submit_ms += ms;
         }
     }
     c->packet_bytes = 0;
@@ -269,6 +329,7 @@ glmt_context *glmt_context_create(glmt_context *share)
     glmt_matrix_init(c);
     glmt_texture_init(c);
     glmt_draw_init(c);
+    glmt_program_init(c);
     c->alpha_func = GL_ALWAYS;
     c->blend_src = GL_ONE;
     c->blend_dst = GL_ZERO;
@@ -283,6 +344,10 @@ glmt_context *glmt_context_create(glmt_context *share)
     c->stencil_func = GL_ALWAYS;
     c->stencil_sfail = c->stencil_zfail = c->stencil_zpass = GL_KEEP;
     c->stencil_value_mask = c->stencil_write_mask = 0xffffffffu;
+    c->stencil_face = GL_FRONT;
+    c->stencil_back_func = GL_ALWAYS;
+    c->stencil_back_sfail = c->stencil_back_zfail = c->stencil_back_zpass = GL_KEEP;
+    c->stencil_back_value_mask = c->stencil_back_write_mask = 0xffffffffu;
     c->clear_depth = 1.0;
     c->draw_buffer = c->read_buffer = GL_BACK;
     c->line_width = c->point_size = 1.0f;
@@ -300,6 +365,7 @@ void glmt_context_destroy(glmt_context *c)
     if (glmt_current == c) glmt_make_current(NULL, NULL);
     glmt_share_release(c->share, c->be);
     glmt_draw_destroy(c);
+    glmt_program_destroy(c);
     free(c->attrib_stack);
     free(c->client_stack);
     free(c->packets);
@@ -380,12 +446,39 @@ static int compare_floats(const void *a, const void *b);
  * The time from a swap to the next frame's first call is no gap: that is the game before it
  * draws (its simulation, and its wait for the frame's time to be up), and the line gives it as
  * what is left of a frame beside its OpenGL part. */
+/* The profile's clock: glmt_now counts whole microseconds on macOS (CLOCK_MONOTONIC there), which
+ * is the size of the gaps this measures. */
+static double profile_now(void)
+{
+#ifdef __APPLE__
+    return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+#else
+    return glmt_now();
+#endif
+}
+
 void glmt_profile_call(struct glmt_context *c)
 {
     struct glmt_stats *s = &c->stats;
-    double now = glmt_now();
+    double now = profile_now();
 
-    if (s->first_call == 0.0) s->first_call = now;
+    /* (the frame's first call on glmt_now's clock, which the swap's times are on) */
+    if (s->first_call == 0.0)
+    {
+        s->first_call = glmt_now();
+        if (s->swap_out > 0.0)
+        {
+            double after = now - s->swap_out;
+
+            s->after_swap_s += after;
+            if (after > s->after_swap_worst_s) s->after_swap_worst_s = after;
+            if (after > 0.0005)
+            {
+                s->after_swap_long++;
+                s->after_swap_long_s += after;
+            }
+        }
+    }
     else
     {
         double gap = now - s->last_call;
@@ -395,6 +488,14 @@ void glmt_profile_call(struct glmt_context *c)
         s->gap_count++;
         if (gap * 1e9 < GLMT_GAP_LONG_NS) s->gap_short_s += gap;
         else s->gap_long_s += gap;
+        if (gap > 0.0)
+        {
+            /* (a crossing by itself is about 0.3 microseconds: scripts/batchtest.zsh) */
+            int kind = gap < 150e-9 ? 0 : gap < 2e-6 ? 1 : gap < 50e-6 ? 2 : 3;
+
+            s->gap_class_s[kind] += gap;
+            s->gap_class_count[kind]++;
+        }
     }
     s->last_call = now;
 }
@@ -440,6 +541,27 @@ static void report_profile(struct glmt_stats *s, double frames)
              gap_percentile(s, 0.9) + GLMT_GAP_STEP_NS,
              s->gap_short_s * 1000.0 / frames, GLMT_GAP_LONG_NS, s->gap_long_s * 1000.0 / frames, (double)s->calls / frames,
              (double)s->calls / frames * (double)(low + GLMT_GAP_STEP_NS) * 1e-6);
+    if (glmt_has(GLMT_FEATURE_IDTECH4))
+    {
+        /* from a frame's swap to its first OpenGL call: the game's own start of a frame */
+        for (uint32_t i = 0; i < n; i++) sorted[i] = s->frame_ms[i] - s->gl_ms[i];
+        qsort(sorted, n, sizeof(float), compare_floats);
+        glmt_log("glmt:   profile by gaps, a frame: %.0f under 150 ns: %.2f ms (the next call of a batch); "
+                 "%.0f of 150 ns to 2 us: %.2f ms (a crossing); %.0f of 2 to 50 us: %.2f ms (the game between two calls); "
+                 "%.1f of 50 us and over: %.2f ms (the game computing, and glmt's backend: submit %.2f ms, present %.2f ms a frame)",
+                 (double)s->gap_class_count[0] / frames, s->gap_class_s[0] * 1000.0 / frames,
+                 (double)s->gap_class_count[1] / frames, s->gap_class_s[1] * 1000.0 / frames,
+                 (double)s->gap_class_count[2] / frames, s->gap_class_s[2] * 1000.0 / frames,
+                 (double)s->gap_class_count[3] / frames, s->gap_class_s[3] * 1000.0 / frames, s->window_submit_ms / frames,
+                 s->window_present_ms / frames);
+        glmt_log("glmt:   profile around the swap, a frame: %.3f ms from the last call to glmt's swap, %.3f ms in it, "
+                 "%.3f ms from its end to the next frame's first call (median of frame less OpenGL part %.2f); "
+                 "that last one over 0.5 ms in %llu frames, %.2f ms each on average, %.2f at worst",
+                 s->before_swap_s * 1000.0 / frames, s->in_swap_s * 1000.0 / frames, s->after_swap_s * 1000.0 / frames,
+                 sorted[n / 2], (unsigned long long)s->after_swap_long,
+                 s->after_swap_long ? s->after_swap_long_s * 1000.0 / (double)s->after_swap_long : 0.0,
+                 s->after_swap_worst_s * 1000.0);
+    }
 }
 
 static int compare_floats(const void *a, const void *b)
@@ -475,20 +597,125 @@ static void report_stats(struct glmt_context *c)
 
         qsort(s->frame_ms, n, sizeof(float), compare_floats);
         median = s->frame_ms[n / 2];
+        s->last_median = median;
         for (uint32_t i = 0; i < n; i++) over += s->frame_ms[i] > median * 1.5f;
         glmt_log("glmt:   frame ms: median %.2f, 99%% %.2f, worst %.2f, %u of %u over 1.5x the median; "
                  "backend's worst: submit %.2f, present %.2f%s",
                  median, s->frame_ms[(uint32_t)((double)(n - 1) * 0.99)], s->frame_ms[n - 1], over, n, s->worst_submit_ms,
                  s->worst_present_ms, note);
+        /* (id Tech 4 only, so that no other game's log changes) The game draws a frame per tick of
+         * its server: whether the frames around the median are even says more than the median. */
+        if (glmt_has(GLMT_FEATURE_IDTECH4))
+            glmt_log("glmt:   frame ms spread: least %.2f, 10%% %.2f, 25%% %.2f, 75%% %.2f, 90%% %.2f, 95%% %.2f",
+                     s->frame_ms[0], s->frame_ms[n / 10], s->frame_ms[n / 4], s->frame_ms[(n * 3) / 4], s->frame_ms[(n * 9) / 10],
+                     s->frame_ms[(n * 19) / 20]);
+    }
+    /* (id Tech 4 only: the game's copies of the frame into a texture, for double vision and heat haze) */
+    if (s->frame_copies)
+    {
+        glmt_log("glmt:   the frame copied into a texture %llu times (%.2f a frame)", (unsigned long long)s->frame_copies,
+                 (double)s->frame_copies / frames);
+        s->frame_copies = 0;
+    }
+    /* (id Tech 4's bring-up: only when there were any, so that no other game's log changes) */
+    if (c->program_draws != c->program_draws_reported)
+    {
+        glmt_log("glmt:   left out: %.0f draws a frame under a vertex or fragment program (each kind is named once above), "
+                 "%llu since the start",
+                 (double)(c->program_draws - c->program_draws_reported) / frames, (unsigned long long)c->program_draws);
+        c->program_draws_reported = c->program_draws;
     }
     s->frame_count = 0;
     memset(s->gap, 0, sizeof(s->gap));
     s->gap_count = 0;
     s->gap_short_s = s->gap_long_s = 0.0;
+    memset(s->gap_class_s, 0, sizeof(s->gap_class_s));
+    memset(s->gap_class_count, 0, sizeof(s->gap_class_count));
+    s->window_submit_ms = s->window_present_ms = 0.0;
+    s->before_swap_s = s->in_swap_s = s->after_swap_s = s->after_swap_long_s = s->after_swap_worst_s = 0.0;
+    s->after_swap_long = 0;
     s->worst_submit_ms = s->worst_present_ms = 0.0;
+    s->slow_frames_said = 0;
+    s->frame_calls_mark = s->frame_uploads_mark = 0; /* (the counters they mark start anew below) */
     s->calls = s->draws = s->vertices = s->indices = s->clears = s->arena_bytes = s->texture_uploads = 0;
     s->report_frames = 0;
     s->report_time = now;
+}
+
+/* ---- GLMT_SHOT=<prefix>: a frame as a picture, from glmt's own surface ----
+ * For looking at what a game draws without looking at the display (a window that is hidden, behind
+ * another or off the screen has the same frame). When the file <prefix>.now exists at a swap (looked
+ * for every 16th frame), the frame as it is about to be presented is read back and written as
+ * <prefix>-<frame>.bmp, and <prefix>.now is removed. So `touch <prefix>.now` asks for one picture.
+ * If <prefix>.trace exists too, it is removed and the frame after the picture's is traced (every
+ * OpenGL entry point by name, as GLMT_TRACE does): the same view, by its calls. */
+
+void glmt_shot_prefix(const char *prefix)
+{
+    snprintf(shot_prefix, sizeof(shot_prefix), "%s", prefix ? prefix : "");
+}
+
+void glmt_trace_next_frame(struct glmt_context *c)
+{
+    if (shot_trace) return;
+    shot_trace = c->stats.frames + 2;
+    glmt_log("glmt: a read-back of the whole frame (a screenshot) in frame %llu: frame %llu is traced",
+             (unsigned long long)c->stats.frames + 1, (unsigned long long)shot_trace);
+}
+
+static void put32(uint8_t *out, uint32_t value)
+{
+    out[0] = (uint8_t)value, out[1] = (uint8_t)(value >> 8), out[2] = (uint8_t)(value >> 16), out[3] = (uint8_t)(value >> 24);
+}
+
+static void shot(struct glmt_context *c)
+{
+    int width = c->surface->width, height = c->surface->height;
+    size_t row = ((size_t)width * 3 + 3) & ~(size_t)3;
+    char trigger[512], name[560], partial[568];
+    uint8_t header[54] = {'B', 'M'}, *rgba, *line;
+    FILE *file;
+
+    snprintf(trigger, sizeof(trigger), "%s.now", shot_prefix);
+    if (access(trigger, F_OK)) return;
+    unlink(trigger);
+    snprintf(name, sizeof(name), "%s.trace", shot_prefix);
+    if (!access(name, F_OK))
+    {
+        unlink(name);
+        shot_trace = c->stats.frames + 2;
+    }
+    if (width <= 0 || height <= 0 || !(rgba = malloc((size_t)width * height * 4 + row))) return;
+    line = rgba + (size_t)width * height * 4;
+    snprintf(name, sizeof(name), "%s-%llu.bmp", shot_prefix, (unsigned long long)c->stats.frames + 1);
+    snprintf(partial, sizeof(partial), "%s.partial", name);
+    c->be->read_pixels(c->be, c->surface->be_surface, 0, 0, width, height, rgba);
+    if ((file = fopen(partial, "wb")))
+    {
+        /* 24 bits a pixel, rows from the bottom up as OpenGL's read-back has them */
+        put32(header + 2, (uint32_t)(sizeof(header) + row * (size_t)height));
+        put32(header + 10, sizeof(header));
+        put32(header + 14, 40);
+        put32(header + 18, (uint32_t)width);
+        put32(header + 22, (uint32_t)height);
+        header[26] = 1;
+        header[28] = 24;
+        put32(header + 34, (uint32_t)(row * (size_t)height));
+        fwrite(header, 1, sizeof(header), file);
+        memset(line, 0, row);
+        for (int y = 0; y < height; y++)
+        {
+            const uint8_t *in = rgba + (size_t)y * width * 4;
+
+            for (int x = 0; x < width; x++) line[x * 3] = in[x * 4 + 2], line[x * 3 + 1] = in[x * 4 + 1], line[x * 3 + 2] = in[x * 4];
+            fwrite(line, 1, row, file);
+        }
+        fclose(file);
+        rename(partial, name);
+        glmt_log("glmt: frame %llu written to %s (%dx%d)", (unsigned long long)c->stats.frames + 1, name, width, height);
+    }
+    else glmt_log("glmt: GLMT_SHOT: %s can not be written", partial);
+    free(rgba);
 }
 
 int glmt_swap_buffers(glmt_surface *surface, int interval)
@@ -500,7 +727,13 @@ int glmt_swap_buffers(glmt_surface *surface, int interval)
     {
         double start;
 
+        if (glmt_profile)
+        {
+            c->stats.swap_in = profile_now();
+            if (c->stats.last_call > 0.0) c->stats.before_swap_s += c->stats.swap_in - c->stats.last_call;
+        }
         glmt_flush_packets(c);
+        if (shot_prefix[0] && !(c->stats.frames & 15)) shot(c);
         start = stats_interval ? glmt_now() : 0.0;
         backend->present(backend, surface->be_surface, interval);
         if (stats_interval)
@@ -508,6 +741,28 @@ int glmt_swap_buffers(glmt_surface *surface, int interval)
             double now = glmt_now(), ms = (now - start) * 1000.0;
 
             if (ms > c->stats.worst_present_ms) c->stats.worst_present_ms = ms;
+            c->stats.window_present_ms += ms;
+            /* (id Tech 4 only, so that no other game's log changes) A frame that took more than
+             * twice the last report's median, and over 6 ms: how much of it was glmt's backend
+             * (the rest is the game, the crossings and glmt's front end), and what it carried.
+             * At most 16 lines between two reports. */
+            if (glmt_has(GLMT_FEATURE_IDTECH4) && c->stats.last_swap > 0.0 && c->stats.last_median > 0.0f)
+            {
+                double frame = (now - c->stats.last_swap) * 1000.0;
+
+                if (frame > 6.0 && frame > 2.0 * c->stats.last_median && c->stats.slow_frames_said < 16)
+                {
+                    c->stats.slow_frames_said++;
+                    glmt_log("glmt:   slow frame %llu: %.1f ms, %.1f of them in glmt's backend (submit %.1f, present %.1f), "
+                             "%llu calls, %llu texture uploads",
+                             (unsigned long long)c->stats.frames + 1, frame, c->stats.frame_submit_ms + ms, c->stats.frame_submit_ms, ms,
+                             (unsigned long long)(c->stats.calls - c->stats.frame_calls_mark),
+                             (unsigned long long)(c->stats.texture_uploads - c->stats.frame_uploads_mark));
+                }
+            }
+            c->stats.frame_submit_ms = 0.0;
+            c->stats.frame_calls_mark = c->stats.calls;
+            c->stats.frame_uploads_mark = c->stats.texture_uploads;
             if (c->stats.last_swap > 0.0 && c->stats.frame_count < GLMT_STATS_FRAMES)
             {
                 /* (start: this swap, after the frame's last packets were submitted) */
@@ -516,6 +771,13 @@ int glmt_swap_buffers(glmt_surface *surface, int interval)
             }
             c->stats.first_call = 0.0;
             c->stats.last_swap = now;
+        }
+        if (glmt_call_hash)
+        {
+            glmt_log("glmt: frame %llu: call hash %016llx over %u calls", (unsigned long long)c->stats.frames + 1,
+                     (unsigned long long)c->call_hash, c->hashed_calls);
+            c->call_hash = 0;
+            c->hashed_calls = 0;
         }
         /* The arena of the frame is gone with the frame. */
         c->arena_epoch++;
@@ -528,11 +790,13 @@ int glmt_swap_buffers(glmt_surface *surface, int interval)
                        (unsigned long long)c->stats.frames, interval);
             c->swap_interval = interval;
         }
-        if (trace_count)
+        if (trace_count || shot_trace)
         {
             /* frame N is what is drawn between swap N - 1 and swap N */
             uint64_t next = c->stats.frames + 1;
-            bool on = traced(next);
+            bool on = traced(next) || next == shot_trace;
+
+            if (shot_trace && next > shot_trace) shot_trace = 0;
             if (on != glmt_trace) glmt_log("glmt: %s of frame %llu", on ? "trace" : "end of the trace, at the swap", (unsigned long long)(on ? next : c->stats.frames));
             glmt_trace = on;
         }
@@ -540,6 +804,11 @@ int glmt_swap_buffers(glmt_surface *surface, int interval)
         {
             report_stats(c);
             log_stub_calls();
+        }
+        if (glmt_profile)
+        {
+            c->stats.swap_out = profile_now();
+            c->stats.in_swap_s += c->stats.swap_out - c->stats.swap_in;
         }
     }
     else backend->present(backend, surface->be_surface, interval);

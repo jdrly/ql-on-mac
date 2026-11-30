@@ -74,7 +74,7 @@ void glmt_matrix_init(struct glmt_context *c)
     c->projection.max = GLMT_PROJECTION_STACK;
     glmt_matrix_identity(c->modelview_store[0]);
     glmt_matrix_identity(c->projection_store[0]);
-    for (int u = 0; u < GLMT_MAX_TEX_UNITS; u++)
+    for (int u = 0; u < GLMT_STATE_TEX_UNITS; u++)
     {
         c->texture_matrix[u].m = c->texture_store[u];
         c->texture_matrix[u].max = GLMT_TEXTURE_STACK;
@@ -104,7 +104,8 @@ static float *current_matrix(struct glmt_context *c)
     /* The texture matrix is not applied: id Tech 3 computes its texture coordinates itself and
      * leaves it at identity. Anything else would draw wrong, so say so. (glLoadIdentity does not
      * come through here.) */
-    if (c->matrix_mode == GL_TEXTURE) GLMT_LOG_ONCE("glmt: the texture matrix is changed, and glmt does not apply it");
+    if (c->matrix_mode == GL_TEXTURE && !glmt_has(GLMT_FEATURE_IDTECH4 | GLMT_FEATURE_TEXTURE_MATRIX))
+        GLMT_LOG_ONCE("glmt: the texture matrix is changed, and glmt does not apply it");
     if (c->matrix_mode == GL_COLOR) GLMT_LOG_ONCE("glmt: the color matrix is changed, and glmt does not apply it");
     return s->m[s->depth];
 }
@@ -118,6 +119,7 @@ static void multiply_current(struct glmt_context *c, const float m[16])
 void glmt_glMatrixMode(GLenum mode)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)mode);
     GLMT_TRACE_ARGS("mode 0x%04x", mode);
     if (mode != GL_MODELVIEW && mode != GL_PROJECTION && mode != GL_TEXTURE && mode != GL_COLOR)
     {
@@ -130,6 +132,7 @@ void glmt_glMatrixMode(GLenum mode)
 void glmt_glLoadIdentity(void)
 {
     GLMT_CONTEXT();
+    GLMT_HASH(0.0);
     struct glmt_matrix_stack *s = current_stack(c);
     glmt_matrix_identity(s->m[s->depth]);
 }
@@ -137,6 +140,11 @@ void glmt_glLoadIdentity(void)
 void glmt_glLoadMatrixf(const GLfloat *m)
 {
     GLMT_CONTEXT();
+    /* (the matrix and not its address: a batch hands over a copy) */
+    GLMT_HASH(0.0);
+    GLMT_HASH_DATA(m, 16 * sizeof(GLfloat));
+    GLMT_TRACE_ARGS("mode 0x%04x: %g %g %g %g, %g %g %g %g, %g %g %g %g, %g %g %g %g", c->matrix_mode, m[0], m[1], m[2], m[3], m[4],
+                    m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
     memcpy(current_matrix(c), m, 16 * sizeof(float));
 }
 

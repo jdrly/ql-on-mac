@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] SDL video driver: OpenGL through glmt (OpenGL 1.x on Metal)
+
+With -Dglmt=<glmt's folder> the SDL2 video driver takes every OpenGL entry point from glmt, hosted
+in the window's Metal view by glmt's own glmt/host/glmt_sdl.c. The window is made without
+SDL_WINDOW_OPENGL and no SDL_GL_* function is called, so no other OpenGL is ever loaded. glmt
+offers OpenGL 1.3, so the renderer runs its legacy (fixed-function) backend.
+
+Written against q2pro 601a8df8 (r3834).
+---
+ meson.build          | 21 ++++++++++-
+ meson_options.txt    | 10 +++++
+ src/unix/video/sdl.c | 87 ++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 117 insertions(+), 1 deletion(-)
+
+diff --git a/meson.build b/meson.build
+index 72394eac..7e7c38a7 100644
+--- a/meson.build
++++ b/meson.build
+@@ -297,6 +297,22 @@ endif
+ 
+ common_deps = [zlib]
+ client_deps = [png, curl, sdl2]
++
++# glmt (OpenGL 1.x on Metal) as the SDL video driver's OpenGL: the option is glmt's folder, with
++# its library built in <folder>/build. The host that puts glmt into an SDL window is glmt's own.
++glmt_dir = get_option('glmt')
++glmt_use = glmt_dir != ''
++if glmt_use
++  if not sdl2.found()
++    error('glmt needs the SDL2 video driver')
++  endif
++  glmt_lib_dir = get_option('glmt-libdir') != '' ? get_option('glmt-libdir') : glmt_dir / 'build'
++  client_src += files(glmt_dir / 'host' / 'glmt_sdl.c')
++  client_deps += declare_dependency(
++    include_directories: include_directories(glmt_dir / 'host', glmt_dir / 'include'),
++    dependencies: cc.find_library('glmt', dirs: glmt_lib_dir))
++  config.set10('USE_GLMT', true)
++endif
+ server_deps = []
+ game_deps = [zlib]
+ 
+@@ -479,7 +495,10 @@ config.set10('USE_PACKETDUP',     get_option('packetdup-hack'))
+ config.set10('USE_TGA',           get_option('tga'))
+ config.set10('USE_' + host_machine.endian().to_upper() + '_ENDIAN', true)
+ 
+-if host_machine.system() == 'darwin'
++if glmt_use
++  # glmt has one kind of context, and it is not a core profile
++  config.set_quoted('DEFGLPROFILE', '')
++elif host_machine.system() == 'darwin'
+   config.set_quoted('DEFGLPROFILE', 'gl3.2')
+ elif get_option('opengl-es1')
+   config.set_quoted('DEFGLPROFILE', 'es1')
+diff --git a/meson_options.txt b/meson_options.txt
+index f964e001..9be07421 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -49,6 +49,16 @@ option('game-new-api',
+   value: false,
+   description: 'Build game using new API for big maps support')
+ 
++option('glmt',
++  type: 'string',
++  value: '',
++  description: 'Absolute path of glmt\'s folder: OpenGL through glmt (OpenGL 1.x on Metal) in the SDL2 video driver')
++
++option('glmt-libdir',
++  type: 'string',
++  value: '',
++  description: 'Absolute path of the folder with glmt\'s library (default: <glmt>/build)')
++
+ option('homedir',
+   type: 'string',
+   value: '~/.q2pro',
+diff --git a/src/unix/video/sdl.c b/src/unix/video/sdl.c
+index 450074f2..55245bb7 100644
+--- a/src/unix/video/sdl.c
++++ b/src/unix/video/sdl.c
+@@ -35,9 +35,21 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include "../res/q2pro.xbm"
+ #include <SDL.h>
+ 
++// USE_GLMT: OpenGL is glmt (OpenGL 1.x on Metal, github.com/jdrly/glmt), hosted in the window's
++// Metal view through glmt/host/glmt_sdl.h. Nothing of SDL's own OpenGL is used then: the window is
++// made without SDL_WINDOW_OPENGL, and neither Apple's OpenGL nor any other is ever loaded.
++#if USE_GLMT
++#include "glmt_sdl.h"
++#endif
++
+ static struct {
+     SDL_Window      *window;
++#if USE_GLMT
++    glmt_sdl        *glmt;
++    int             interval;
++#else
+     SDL_GLContext   *context;
++#endif
+     vidFlags_t      flags;
+ 
+     int             width;
+@@ -57,6 +69,26 @@ OPENGL STUFF
+ ===============================================================================
+ */
+ 
++#if USE_GLMT
++
++static void *get_proc_addr(const char *sym)
++{
++    return glmt_sdl_get_proc_address(sym);
++}
++
++static void swap_buffers(void)
++{
++    glmt_sdl_swap(sdl.glmt, sdl.interval);
++}
++
++static void swap_interval(int val)
++{
++    // glmt takes the interval with each swap: 0 shows a frame at once, 1 waits for the display
++    sdl.interval = val > 0 ? 1 : 0;
++}
++
++#else
++
+ static void set_gl_attributes(void)
+ {
+     r_opengl_config_t cfg = R_GetGLConfig();
+@@ -104,6 +136,8 @@ static void swap_interval(int val)
+         Com_EPrintf("Couldn't set swap interval %d: %s\n", val, SDL_GetError());
+ }
+ 
++#endif // !USE_GLMT
++
+ /*
+ ===============================================================================
+ 
+@@ -116,7 +150,12 @@ static void mode_changed(void)
+ {
+     SDL_GetWindowSize(sdl.window, &sdl.win_width, &sdl.win_height);
+ 
++#if USE_GLMT
++    glmt_sdl_resize(sdl.glmt);
++    glmt_sdl_drawable_size(sdl.glmt, &sdl.width, &sdl.height);
++#else
+     SDL_GL_GetDrawableSize(sdl.window, &sdl.width, &sdl.height);
++#endif
+ 
+     Uint32 flags = SDL_GetWindowFlags(sdl.window);
+     if (flags & SDL_WINDOW_FULLSCREEN)
+@@ -243,8 +282,13 @@ static int get_dpi_scale(void)
+ 
+ static void shutdown(void)
+ {
++#if USE_GLMT
++    if (sdl.glmt)
++        glmt_sdl_destroy(sdl.glmt);
++#else
+     if (sdl.context)
+         SDL_GL_DeleteContext(sdl.context);
++#endif
+ 
+     if (sdl.window)
+         SDL_DestroyWindow(sdl.window);
+@@ -253,6 +297,27 @@ static void shutdown(void)
+     memset(&sdl, 0, sizeof(sdl));
+ }
+ 
++#if USE_GLMT
++static bool create_window_and_context(const vrect_t *rc)
++{
++    sdl.window = SDL_CreateWindow(PRODUCT, rc->x, rc->y, rc->width, rc->height,
++                                  SDL_WINDOW_RESIZABLE | GLMT_SDL_WINDOW_FLAGS);
++    if (!sdl.window) {
++        Com_EPrintf("Couldn't create SDL window: %s\n", SDL_GetError());
++        return false;
++    }
++
++    sdl.glmt = glmt_sdl_create(sdl.window);
++    if (!sdl.glmt) {
++        Com_EPrintf("Couldn't start glmt: %s\n", glmt_sdl_error());
++        SDL_DestroyWindow(sdl.window);
++        sdl.window = NULL;
++        return false;
++    }
++
++    return true;
++}
++#else
+ static bool create_window_and_context(const vrect_t *rc)
+ {
+     sdl.window = SDL_CreateWindow(PRODUCT, rc->x, rc->y, rc->width, rc->height,
+@@ -272,6 +337,7 @@ static bool create_window_and_context(const vrect_t *rc)
+ 
+     return true;
+ }
++#endif
+ 
+ static bool init(void)
+ {
+@@ -282,7 +348,9 @@ static bool init(void)
+         return false;
+     }
+ 
++#if !USE_GLMT
+     set_gl_attributes();
++#endif
+ 
+     SDL_SetEventFilter(my_event_filter, NULL);
+ 
+@@ -291,6 +359,13 @@ static bool init(void)
+         rc.y = SDL_WINDOWPOS_UNDEFINED;
+     }
+ 
++#if USE_GLMT
++    // no second try with other attributes: there is one glmt and no other OpenGL behind it
++    if (!create_window_and_context(&rc)) {
++        shutdown();
++        return false;
++    }
++#else
+     if (!create_window_and_context(&rc)) {
+         Com_Printf("Falling back to failsafe config\n");
+         SDL_GL_ResetAttributes();
+@@ -299,6 +374,7 @@ static bool init(void)
+             return false;
+         }
+     }
++#endif
+ 
+     SDL_SetWindowMinimumSize(sdl.window, 320, 240);
+ 
+@@ -316,6 +392,16 @@ static bool init(void)
+     }
+ 
+     cvar_t *vid_hwgamma = Cvar_Get("vid_hwgamma", "0", CVAR_REFRESH);
++#if USE_GLMT
++    // No hardware gamma with glmt: SDL's ramp is the display's own transfer table, for the whole
++    // screen and for as long as the program lives, and on the Mac it was seen to change nothing
++    // while Q2PRO, taking it for working, stopped applying vid_gamma to textures. Without it
++    // vid_gamma is baked into the textures, as it is wherever hardware gamma is not supported.
++    if (vid_hwgamma->integer) {
++        Com_Printf("...hardware gamma is not available with glmt: vid_gamma is applied to textures\n");
++        Cvar_Reset(vid_hwgamma);
++    }
++#else
+     if (vid_hwgamma->integer) {
+         Uint16  gamma[3][256];
+ 
+@@ -328,6 +414,7 @@ static bool init(void)
+             Cvar_Reset(vid_hwgamma);
+         }
+     }
++#endif
+ 
+     Com_Printf("Using SDL video driver: %s\n", SDL_GetCurrentVideoDriver());
+ 

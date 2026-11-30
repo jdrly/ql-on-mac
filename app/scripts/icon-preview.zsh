@@ -9,7 +9,7 @@
 # It is not id Software's Quake emblem, and must not become a copy of it.
 set -euo pipefail
 here="${0:A:h}"
-doc="${here:h}/src/AppIcon.icon"
+doc="${ICON_DOC:-${here:h}/src/AppIcon.icon}"   # (ICON_DOC: another app's document, the pack's is pack/AppIcon.icon)
 out="${1:-${here:h:h}/work/app-icon}"
 ictool="${ICTOOL:-/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Executables/ictool}"
 [[ -x "$ictool" ]] || { print -u2 "no ictool at $ictool (it comes with Xcode's Icon Composer)"; exit 1; }

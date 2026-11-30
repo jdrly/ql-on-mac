@@ -38,18 +38,23 @@ Nobody else has run it yet. Expect rough edges, and read
 
 ## Install and play
 
-Download `QL-on-Mac-0.1.0.dmg` from the
+Download `QL-on-Mac-0.2.0.dmg` from the
 [latest release](https://github.com/jdrly/ql-on-mac/releases/latest), open it and drag QL on Mac
 to Applications. The app is signed with my Developer ID and notarized by Apple.
 
-<img src="docs/images/app.png" width="506" alt="QL on Mac's window: Play, the frame cap, Retina, Steam in the background, Quit Steam with the game, Automatic updates">
+<img src="docs/images/app.png" width="480" alt="QL on Mac's window: Play, the frame cap, Retina, Steam in the background, Quit Steam with the game, Automatic updates">
 
-Install downloads the Wine engine, makes a bottle and runs Valve's Steam installer. Then Steam
-opens. You sign in there and install Quake Live. After that the window has Play. The button says
-how far the start is while Steam comes up, signs in and launches the game.
+Download on Steam downloads the Wine engine, makes a bottle and runs Valve's Steam installer.
+Then Steam opens. You sign in there and install Quake Live. After that the window has Play. The
+button says how far the start is while Steam comes up, signs in and launches the game.
 
-The app keeps everything in `~/Library/Application Support/QL on Mac`. More, then Uninstall,
-removes it. [`app/README.md`](app/README.md) has the details.
+The app keeps everything in `~/Library/Application Support/Quakes on Mac`. More, then
+Uninstall, removes the game. [`app/README.md`](app/README.md) has the details.
+
+0.1.0 updates itself to 0.2.0. The first time 0.2.0 opens it moves Steam and Quake Live from
+0.1.0's folder to the new one, once. Your Steam sign-in, the game and its configs are kept. If
+you built 0.1.0 yourself, it has no update feed and never offers the new version. Download the
+disk image once and replace the app.
 
 ### From the scripts
 

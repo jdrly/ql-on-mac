@@ -6,6 +6,8 @@
 /app/dist/
 /app/.cache/
 /app/release/
+/app/kit/.build/
+/app/games/*/.build/
 
 # an agent's notes about the checkout it works in are not part of the project
 AGENTS.md

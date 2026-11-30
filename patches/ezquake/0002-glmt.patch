@@ -1,0 +1,432 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] OpenGL through glmt (OpenGL 1.x on Metal) in place of the
+ system's OpenGL.
+
+With GLMT_DIR (glmt's source folder) and GLMT_BUILD_DIR (its build: libglmt, glmt_gl_names.h) the
+classic renderer alone is built, glmt's SDL2 host (host/glmt_sdl.c) is compiled in and stands in
+for SDL's OpenGL context, every OpenGL name called directly becomes glmt's exported function, and
+the system's OpenGL is not linked.
+
+The window is a Metal one with a high-resolution drawable: glConfig.vidWidth and vidHeight are the
+drawable's pixels, and SDL's mouse positions stay in the window's points.
+---
+ CMakeLists.txt      |  27 ++++++++-
+ src/gl_local.h      |   7 +++
+ src/gl_misc.c       |   8 +++
+ src/gl_state.c      |   6 ++
+ src/glc_state.c     |   4 ++
+ src/vid_common_gl.c |  13 ++++-
+ src/vid_sdl2.c      | 132 ++++++++++++++++++++++++++++++++++++++++++--
+ 7 files changed, 188 insertions(+), 9 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a725278d..b15a4cc4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -13,6 +13,16 @@ option(DEBUG_MEMORY_ALLOCATIONS "Enable debug prints for memory allocations" OFF
+ option(ENABLE_SANDBOX           "Enables application sandboxing (macOS)"      ON)
+ option(ENABLE_LTO               "Enable Link Time Optimization"               ON)
+ 
++# OpenGL through glmt (OpenGL 1.x on Metal) in place of the system's OpenGL: GLMT_DIR is glmt's
++# source folder (host/glmt_sdl.c, include/glmt.h), GLMT_BUILD_DIR where it was built (libglmt and
++# glmt_gl_names.h). glmt has the fixed-function pipeline only, so the classic renderer alone.
++set(GLMT_DIR "" CACHE PATH "glmt's source folder: draw through glmt, not the system's OpenGL")
++set(GLMT_BUILD_DIR "" CACHE PATH "glmt's build folder (libglmt, glmt_gl_names.h)")
++if(GLMT_DIR)
++    set(RENDERER_MODERN_OPENGL OFF CACHE BOOL "Enable modern OpenGL renderer" FORCE)
++    set(RENDERER_CLASSIC_OPENGL ON CACHE BOOL "Enable classic OpenGL renderer" FORCE)
++endif()
++
+ if(NOT RENDERER_CLASSIC_OPENGL AND NOT RENDERER_MODERN_OPENGL)
+     message(FATAL_ERROR "At least one of RENDERER_CLASSIC_OPENGL or RENDERER_MODERN_OPENGL must be enabled.")
+ endif()
+@@ -881,7 +891,7 @@ target_link_libraries(ezquake PRIVATE
+         $<$<AND:$<BOOL:${HAVE_SPEEX}>,$<BOOL:${HAVE_SPEEXDSP}>>:Dep::Speex>
+         $<$<AND:$<BOOL:${HAVE_SPEEX}>,$<BOOL:${HAVE_SPEEXDSP}>>:Dep::SpeexDSP>
+ 
+-        OpenGL::GL
++        $<$<NOT:$<BOOL:${GLMT_DIR}>>:OpenGL::GL>
+         Threads::Threads
+ 
+         ${FRAMEWORK_APPKIT}
+@@ -894,6 +904,21 @@ if(MATH)
+     target_link_libraries(ezquake PRIVATE ${MATH})
+ endif()
+ 
++if(GLMT_DIR)
++    # glmt's SDL2 host is compiled into the program; every OpenGL name the program calls directly
++    # becomes glmt's exported function (glmt_gl_names.h), and the system's OpenGL is not linked, so
++    # a name glmt lacks fails the link.
++    find_library(GLMT_LIBRARY glmt PATHS ${GLMT_BUILD_DIR} NO_DEFAULT_PATH REQUIRED)
++    target_sources(ezquake PRIVATE ${GLMT_DIR}/host/glmt_sdl.c)
++    target_include_directories(ezquake PRIVATE ${GLMT_DIR}/host ${GLMT_DIR}/include)
++    target_compile_definitions(ezquake PRIVATE EZ_GLMT)
++    target_compile_options(ezquake PRIVATE -include ${GLMT_BUILD_DIR}/glmt_gl_names.h)
++    target_link_libraries(ezquake PRIVATE ${GLMT_LIBRARY})
++    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
++        target_link_options(ezquake PRIVATE -Wl,-rpath,@executable_path/../Frameworks)
++    endif()
++endif()
++
+ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+     string(TOLOWER "ezQuake" EXECUTABLE_NAME)
+ elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
+diff --git a/src/gl_local.h b/src/gl_local.h
+index e36ae238..ba56d9a0 100644
+--- a/src/gl_local.h
++++ b/src/gl_local.h
+@@ -23,6 +23,13 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ #include <SDL_opengl.h>
+ #include <SDL_opengl_glext.h>
+ 
++#ifdef EZ_GLMT
++// OpenGL is glmt (OpenGL 1.x on Metal): there is no SDL OpenGL context to ask
++#include "glmt_sdl.h"
++#define SDL_GL_GetProcAddress(name)     glmt_sdl_get_proc_address(name)
++#define SDL_GL_ExtensionSupported(name) (glmt_sdl_extension_supported(name) ? SDL_TRUE : SDL_FALSE)
++#endif
++
+ #include "gl_model.h"
+ #include "r_framestats.h"
+ #include "r_trace.h"
+diff --git a/src/gl_misc.c b/src/gl_misc.c
+index 5e2de665..66863280 100644
+--- a/src/gl_misc.c
++++ b/src/gl_misc.c
+@@ -213,7 +213,15 @@ void GL_PrintGfxInfo(void)
+ 	}
+ 
+ 	Com_Printf_State(PRINT_ALL, "Video\n");
++#ifdef EZ_GLMT
++	// what is drawn at: the drawable's pixels. SDL's display mode on a Retina display is in points.
++	GL_PrintInfoLine("Resolution:", 12, "%dx%d pixels@%dhz [%s]", glConfig.vidWidth, glConfig.vidHeight, current.refresh_rate, r_fullscreen.integer ? "fullscreen" : "windowed");
++	if (current.w != glConfig.vidWidth || current.h != glConfig.vidHeight) {
++		GL_PrintInfoLine("Display mode:", 12, "%dx%d points", current.w, current.h);
++	}
++#else
+ 	GL_PrintInfoLine("Resolution:", 12, "%dx%d@%dhz [%s]", current.w, current.h, current.refresh_rate, r_fullscreen.integer ? "fullscreen" : "windowed");
++#endif
+ 	GL_PrintInfoLine("Format:", 12, "%2d-bit color\n%2d-bit z-buffer\n%2d-bit stencil", glConfig.colorBits, glConfig.depthBits, glConfig.stencilBits);
+ 	if (GL_FramebufferEnabled3D()) {
+ 		GL_PrintInfoLine("Framebuffer:", 12, "%dx%d,%s\n", GL_FrameBufferWidth(framebuffer_std), GL_FrameBufferHeight(framebuffer_std), GL_FramebufferZBufferString(framebuffer_std));
+diff --git a/src/gl_state.c b/src/gl_state.c
+index b0876d97..704c5396 100644
+--- a/src/gl_state.c
++++ b/src/gl_state.c
+@@ -244,7 +244,9 @@ C_ASSERT(sizeof(txtTextureEnvModeValues) / sizeof(txtTextureEnvModeValues[0]) ==
+ rendering_state_t* R_InitRenderingState(r_state_id id, qbool default_state, const char* name, r_vao_id vao)
+ {
+ 	rendering_state_t* state = &states[id];
++#ifndef EZ_GLMT
+ 	SDL_Window* window = SDL_GL_GetCurrentWindow();
++#endif
+ 
+ 	strlcpy(state->name, name, sizeof(state->name));
+ 
+@@ -260,7 +262,11 @@ rendering_state_t* R_InitRenderingState(r_state_id id, qbool default_state, cons
+ 
+ 	state->currentViewportX = 0;
+ 	state->currentViewportY = 0;
++#ifdef EZ_GLMT
++	glmt_sdl_drawable_size(glmt_sdl_current(), &state->currentViewportWidth, &state->currentViewportHeight);
++#else
+ 	SDL_GL_GetDrawableSize(window, &state->currentViewportWidth, &state->currentViewportHeight);
++#endif
+ 
+ 	state->cullface.enabled = false;
+ 	state->cullface.mode = r_cullface_back;
+diff --git a/src/glc_state.c b/src/glc_state.c
+index 33aa1287..290fba56 100644
+--- a/src/glc_state.c
++++ b/src/glc_state.c
+@@ -288,6 +288,10 @@ void GLC_Begin(GLenum primitive)
+ }
+ 
+ #undef glEnd
++#ifdef EZ_GLMT
++// (glmt_gl_names.h's name for it, which the line above took away)
++#define glEnd glmt_glEnd
++#endif
+ 
+ void GLC_End(void)
+ {
+diff --git a/src/vid_common_gl.c b/src/vid_common_gl.c
+index c4e528c6..2877fe03 100644
+--- a/src/vid_common_gl.c
++++ b/src/vid_common_gl.c
+@@ -176,14 +176,23 @@ static void GL_PopulateConfig(void)
+ {
+ 	int r, g, b, a;
+ 
++#ifdef EZ_GLMT
++	glGetIntegerv(GL_RED_BITS, &r);
++	glGetIntegerv(GL_GREEN_BITS, &g);
++	glGetIntegerv(GL_BLUE_BITS, &b);
++	glGetIntegerv(GL_ALPHA_BITS, &a);
++	glGetIntegerv(GL_DEPTH_BITS, &glConfig.depthBits);
++	glGetIntegerv(GL_STENCIL_BITS, &glConfig.stencilBits);
++#else
+ 	SDL_GL_GetAttribute(SDL_GL_RED_SIZE, &r);
+ 	SDL_GL_GetAttribute(SDL_GL_GREEN_SIZE, &g);
+ 	SDL_GL_GetAttribute(SDL_GL_BLUE_SIZE, &b);
+ 	SDL_GL_GetAttribute(SDL_GL_ALPHA_SIZE, &a);
+-
+-	glConfig.colorBits = r + g + b + a;
+ 	SDL_GL_GetAttribute(SDL_GL_DEPTH_SIZE, &glConfig.depthBits);
+ 	SDL_GL_GetAttribute(SDL_GL_STENCIL_SIZE, &glConfig.stencilBits);
++#endif
++
++	glConfig.colorBits = r + g + b + a;
+ 
+ 	glConfig.vendor_string = glGetString(GL_VENDOR);
+ 	glConfig.renderer_string = glGetString(GL_RENDERER);
+diff --git a/src/vid_sdl2.c b/src/vid_sdl2.c
+index dad8fcc7..f067e267 100644
+--- a/src/vid_sdl2.c
++++ b/src/vid_sdl2.c
+@@ -38,7 +38,9 @@ void Sys_ActiveAppChanged (void);
+ 
+ #ifdef __APPLE__
+ #include <OpenGL/gl.h>
++#ifndef EZ_GLMT
+ #include <OpenGL/OpenGL.h>
++#endif
+ #include "in_osx.h"
+ #else
+ #include <GL/gl.h>
+@@ -61,6 +63,16 @@ void Sys_ActiveAppChanged (void);
+ #include "r_renderer.h"
+ #include "r_program.h"
+ 
++#ifdef EZ_GLMT
++// OpenGL is glmt (OpenGL 1.x on Metal): its SDL2 host stands in for SDL's OpenGL context. The
++// window is a Metal one with a high-resolution drawable, so its size in points (what SDL's window
++// and mouse functions count in) and the size OpenGL draws at (glConfig.vidWidth/vidHeight, the
++// drawable's pixels) differ on a Retina display.
++#include "glmt_sdl.h"
++static int glmt_swap_interval = 0;
++
++#endif
++
+ SDL_GLContext GLM_SDL_CreateContext(SDL_Window* window);
+ SDL_GLContext GLC_SDL_CreateContext(SDL_Window* window);
+ 
+@@ -107,6 +119,31 @@ void IN_Restart_f(void);
+ static SDL_Window       *sdl_window;
+ static SDL_GLContext    sdl_context;
+ 
++#ifdef EZ_GLMT
++// The drawable's pixels per point of the window: 2 on a Retina display, 1 otherwise.
++static float VID_GLMT_PixelScale(void)
++{
++	int points = 0, pixels = 0;
++
++	if (!sdl_window || !glmt_sdl_current()) {
++		return 1;
++	}
++	SDL_GetWindowSize(sdl_window, &points, NULL);
++	glmt_sdl_drawable_size(glmt_sdl_current(), &pixels, NULL);
++	return (points > 0 && pixels > points) ? (float)pixels / points : 1;
++}
++
++static void VID_GLMT_UpdateSize(void)
++{
++	glmt_sdl* host = glmt_sdl_current();
++
++	if (host) {
++		glmt_sdl_resize(host);
++		glmt_sdl_drawable_size(host, &glConfig.vidWidth, &glConfig.vidHeight);
++	}
++}
++#endif
++
+ glconfig_t glConfig;
+ qbool vid_hwgamma_enabled = false;
+ static qbool mouse_active = false;
+@@ -271,11 +308,32 @@ qbool IN_QuakeMouseCursorRequired(void)
+ 	return mouse_active && IN_MouseTrackingRequired() && !IN_OSMouseCursorRequired();
+ }
+ 
++#ifdef EZ_GLMT
++// SDL's mouse positions are in the window's points, not in the drawable's pixels
++static void VID_WindowCentre(int* x, int* y)
++{
++	int w = 0, h = 0;
++
++	SDL_GetWindowSize(sdl_window, &w, &h);
++	*x = w / 2;
++	*y = h / 2;
++}
++#else
++static void VID_WindowCentre(int* x, int* y)
++{
++	*x = glConfig.vidWidth / 2;
++	*y = glConfig.vidHeight / 2;
++}
++#endif
++
+ static void IN_SnapMouseBackToCentre(void)
+ {
+-	SDL_WarpMouseInWindow(sdl_window, glConfig.vidWidth / 2, glConfig.vidHeight / 2);
+-	old_x = glConfig.vidWidth / 2;
+-	old_y = glConfig.vidHeight / 2;
++	int x, y;
++
++	VID_WindowCentre(&x, &y);
++	SDL_WarpMouseInWindow(sdl_window, x, y);
++	old_x = x;
++	old_y = y;
+ }
+ 
+ static void in_raw_callback(cvar_t *var, char *value, qbool *cancel)
+@@ -597,9 +655,17 @@ static void window_event(SDL_WindowEvent *event)
+ 			break;
+ 
+ 		case SDL_WINDOWEVENT_RESIZED:
++#ifdef EZ_GLMT
++			// fullscreen or not: OpenGL draws at the drawable's size
++			VID_GLMT_UpdateSize();
++			if ((flags & SDL_WINDOW_FULLSCREEN) && (!r_conwidth.integer || !r_conheight.integer))
++				VID_UpdateConRes();
++#endif
+ 			if (!(flags & SDL_WINDOW_FULLSCREEN)) {
++#ifndef EZ_GLMT
+ 				glConfig.vidWidth = event->data1;
+ 				glConfig.vidHeight = event->data2;
++#endif
+ 				if (r_win_save_size.integer) {
+ 					Cvar_LatchedSetValue(&vid_win_width, event->data1);
+ 					Cvar_LatchedSetValue(&vid_win_height, event->data2);
+@@ -931,8 +997,13 @@ static void HandleEvents(void)
+ 		mx = pos_x - old_x;
+ 		my = pos_y - old_y;
+ 
+-		cursor_x = min(max(0, cursor_x + (pos_x - glConfig.vidWidth / 2) * factor), VID_RenderWidth2D());
+-		cursor_y = min(max(0, cursor_y + (pos_y - glConfig.vidHeight / 2) * factor), VID_RenderHeight2D());
++		{
++			int centre_x, centre_y;
++
++			VID_WindowCentre(&centre_x, &centre_y);
++			cursor_x = min(max(0, cursor_x + (pos_x - centre_x) * factor), VID_RenderWidth2D());
++			cursor_y = min(max(0, cursor_y + (pos_y - centre_y) * factor), VID_RenderHeight2D());
++		}
+ 
+ 		IN_SnapMouseBackToCentre();
+ 	}
+@@ -961,7 +1032,11 @@ void VID_Shutdown(qbool restart)
+ 	R_Shutdown(restart ? r_shutdown_restart : r_shutdown_full);
+ 
+ 	if (sdl_context) {
++#ifdef EZ_GLMT
++		glmt_sdl_destroy((glmt_sdl*)sdl_context);
++#else
+ 		SDL_GL_DeleteContext(sdl_context);
++#endif
+ 		sdl_context = NULL;
+ 	}
+ 
+@@ -1234,11 +1309,24 @@ static SDL_GLContext VID_SDL_GL_SetupContextAttributes(void)
+ 		return GLM_SDL_CreateContext(sdl_window);
+ 	}
+ #endif
++#ifdef EZ_GLMT
++	{
++		// what stands in for the context: glmt's host for this window
++		glmt_sdl* host = glmt_sdl_create(sdl_window);
++
++		if (!host) {
++			Con_Printf("glmt: %s\n", glmt_sdl_error());
++			SDL_SetError("glmt: %s", glmt_sdl_error());
++		}
++		return (SDL_GLContext)host;
++	}
++#else
+ #ifdef RENDERER_OPTION_CLASSIC_OPENGL
+ 	if (R_UseImmediateOpenGL()) {
+ 		return GLC_SDL_CreateContext(sdl_window);
+ 	}
+ #endif
++#endif
+ #ifdef RENDERER_OPTION_VULKAN
+ 	if (R_UseVulkan()) {
+ 		//return VK_SDL_CreateContext(sdl_window);
+@@ -1393,7 +1481,11 @@ static void VID_SDL_Init(void)
+ 
+ 	VID_SDL_InitSubSystem();
+ 
++#ifdef EZ_GLMT
++	flags = SDL_WINDOW_RESIZABLE | GLMT_SDL_WINDOW_FLAGS | SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_SHOWN;
++#else
+ 	flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL | SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_SHOWN;
++#endif
+ 	// MEAG: deliberately not specifying SDL_WINDOW_ALLOW_HIGHDPI as in our current workflow, it
+ 	//          breaks retina devices (we ask for display resolution and get told lower value)
+ 	//       Understand this is meant to be helped by NSHighResolutionCapable in Info.plist, but
+@@ -1472,8 +1564,15 @@ static void VID_SDL_Init(void)
+ 					if (!sdl_context) {
+ 						SDL_DestroyWindow(sdl_window);
+ 						sdl_window = NULL;
++#ifdef EZ_GLMT
++						// the other attempts ask SDL's OpenGL for less, which changes nothing here
++						break;
++#endif
+ 					}
+ 					else {
++#ifdef EZ_GLMT
++						VID_GLMT_UpdateSize();
++#endif
+ 						break;
+ 					}
+ 				}
+@@ -1547,6 +1646,10 @@ static void VID_SDL_Init(void)
+ 	glConfig.initialized = true;
+ }
+ 
++#ifdef EZ_GLMT
++#define SDL_GL_SwapWindow(window) glmt_sdl_swap(glmt_sdl_current(), glmt_swap_interval)
++#endif
++
+ static void VID_SwapBuffers (void)
+ {
+ 	SDL_GL_SwapWindow(sdl_window);
+@@ -1588,13 +1691,20 @@ void R_BeginRendering(int *x, int *y, int *width, int *height)
+ 
+ void R_EndRendering(void)
+ {
++#ifdef EZ_GLMT
++	if (r_swapInterval.modified) {
++		// glmt takes the interval with each swap; it has no late swap tearing (-1)
++		glmt_swap_interval = r_swapInterval.integer ? 1 : 0;
++		r_swapInterval.modified = false;
++	}
++#endif
+ 	if (r_swapInterval.modified) {
+ 		if (r_swapInterval.integer == 0) {
+ 			if (SDL_GL_SetSwapInterval(0)) {
+ 				Con_Printf("vsync: Failed to disable vsync...\n");
+ 			}
+             // MacOS vsync fix
+-            #ifdef __APPLE__
++            #if defined(__APPLE__) && !defined(EZ_GLMT)
+             GLint                       sync = 0;
+             CGLContextObj               ctx = CGLGetCurrentContext();
+             CGLSetParameter(ctx, kCGLCPSwapInterval, &sync);
+@@ -1902,8 +2012,18 @@ static void VID_UpdateConRes(void)
+ 
+ 	// Default
+ 	if (r_conwidth.integer == 0 && r_conheight.integer == 0) {
++#ifdef EZ_GLMT
++		// vid_conscale counts in the window's points, as on a display that is not scaled: on a
++		// Retina display the drawable has twice the pixels, and the console and the HUD would
++		// come out at half their size
++		float conscale = r_conscale.value * VID_GLMT_PixelScale();
++
++		vid.width = vid.conwidth = bound(320, (int)(vidWidth  / conscale), vidWidth);
++		vid.height = vid.conheight = bound(200, (int)(vidHeight / conscale), vidHeight);
++#else
+ 		vid.width = vid.conwidth = bound(320, (int)(vidWidth  / r_conscale.value), vidWidth);
+ 		vid.height = vid.conheight = bound(200, (int)(vidHeight / r_conscale.value), vidHeight);
++#endif
+ 
+ 		set_width = set_height = true;
+ 	}

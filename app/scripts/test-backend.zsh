@@ -48,6 +48,9 @@ print -r -- "not really Valve's" >"$box/SteamSetup.exe"
 
 export QLOM_ROOT="$box/root" QLOM_TEST_ENGINE="$box/engine.tar.xz" QLOM_TEST_STEAM="$box/SteamSetup.exe"
 export QLOM_DISPLAY="3840x2160 1920x1080"
+# QLOM_TEST_SANDBOX_ONLY=1: the stand-ins and no more, for a test that drives the backend itself
+# (test-window.zsh: the app's own model)
+[[ -z "${QLOM_TEST_SANDBOX_ONLY:-}" ]] || exit 0
 q() { "$box/res/qlom.zsh" "$@" 2>&1; }
 S="$QLOM_ROOT/support" U="$QLOM_ROOT/support/engine/lib/wine/aarch64-unix"
 steam="$S/bottle/drive_c/Program Files (x86)/Steam"

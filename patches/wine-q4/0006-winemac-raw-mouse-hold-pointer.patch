@@ -1,0 +1,415 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] winemac.drv: Raw mouse moves, a re-centred pointer and a held
+ pointer, three settings for a program that reads the mouse through a hook.
+
+For glmt's program, from the environment, each while the program clips the pointer:
+
+WINE_GLMT_RAW_MOUSE=1: the movement of a GameController mouse is sent as the mouse move itself
+(the device's own counts, what raw input gets), every mouse move is relative, and the
+pointer's own move is left out while that mouse reports.
+
+WINE_GLMT_RECENTER_POINTER=1: the Mac's pointer is put back at the middle of the clip whenever
+it has strayed a quarter of the clip's size from it, while the application is active. What a
+program that calls SetCursorPos every frame gets (Quake Live does in raw mode).
+
+WINE_GLMT_HOLD_POINTER=1: the Mac's pointer is confined to a few points at the middle of the
+clip.
+
+For Quake 4: its DirectInput (the old interface) reads the mouse through a low-level hook, so
+it saw the Mac's pointer movement, with macOS's speed and acceleration, and dinput's clip (the
+window less a pixel, never re-centred) lets the pointer reach the Dock and the menu bar under
+the game's full-screen Space.
+
+While raw mouse moves are on, a button or the wheel is sent without the pointer's place (as an
+absolute move it read as a jump: the view snapped at every shot), and once a GameController
+mouse has reported and while one is connected the pointer's own moves are never sent.
+
+The settings are decided by the program's name, quake4.exe having the first two and every
+other program none; the variables only try the other way (1 or 0 for the process). The driver's
+built-in list of glmt's programs has quake4.exe beside quakelive_steam.exe.
+---
+ dlls/winemac.drv/cocoa_app.m     | 80 +++++++++++++++++++++++++++++++++++++++-
+ dlls/winemac.drv/cocoa_gcmouse.m | 16 ++++++++
+ dlls/winemac.drv/glmt.c          | 21 ++++++++---
+ dlls/winemac.drv/macdrv.h        |  1 +
+ dlls/winemac.drv/macdrv_cocoa.h  |  5 +++
+ dlls/winemac.drv/macdrv_main.c   | 34 +++++++++++++++++
+ dlls/winemac.drv/mouse.c         | 43 +++++++++++++++++++++
+ 7 files changed, 193 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 42004f3fa93..43a272cd32c 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1656,6 +1656,7 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+             CGPoint point = CGEventGetLocation([anEvent CGEvent]);
+             macdrv_event* event;
+             BOOL absolute;
++            BOOL warped = FALSE;
+ 
+             // If we recently warped the cursor (other than in our cursor-clipping
+             // event tap), discard mouse move events until we see an event which is
+@@ -1667,9 +1668,27 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+ 
+                 lastSetCursorPositionTime = 0;
+                 forceNextMouseMoveAbsolute = TRUE;
++                warped = TRUE;
+             }
+ 
+-            if (forceNextMouseMoveAbsolute || targetWindow != lastTargetWindow)
++            if ((raw_mouse_moves || hold_pointer || recenter_pointer) && self.clippingCursor)
++            {
++                /* The first move after a warp is left out: its deltas can carry the warp. */
++                if (warped)
++                {
++                    lastTargetWindow = targetWindow;
++                    return;
++                }
++
++                /* Only the movement counts: Wine's cursor is moved by the device's counts
++                   (raw mouse moves) or the pointer stands at the middle of the clip (held),
++                   so the pointer's place is not Wine's cursor's.  An absolute move would set
++                   Wine's cursor to it and read as a jump to a program that takes differences
++                   of positions.  (forceNextMouseMoveAbsolute stays for the first move after
++                   the clip.) */
++                absolute = FALSE;
++            }
++            else if (forceNextMouseMoveAbsolute || targetWindow != lastTargetWindow)
+             {
+                 absolute = TRUE;
+                 forceNextMouseMoveAbsolute = FALSE;
+@@ -1763,6 +1782,27 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+             macdrv_release_event(event);
+ 
+             lastTargetWindow = targetWindow;
++
++            /* Put a pointer that has strayed back at the middle of the clip (see
++               setup_options): a quarter of the clip's size is well short of its edges. */
++            if (recenter_pointer && self.clippingCursor && [NSApp isActive])
++            {
++                CGPoint at = CGEventGetLocation([anEvent CGEvent]);
++                CGRect clip = clipCursorHandler.cursorClipRect;
++                CGPoint middle = CGPointMake(floor(CGRectGetMidX(clip)), floor(CGRectGetMidY(clip)));
++
++                if (fabs(at.x - middle.x) > CGRectGetWidth(clip) / 4 ||
++                    fabs(at.y - middle.y) > CGRectGetHeight(clip) / 4)
++                {
++                    static BOOL said_first;
++
++                    if ([self setCursorPosition:middle] && !said_first)
++                    {
++                        said_first = TRUE;
++                        fprintf(stderr, "winemac: pointer re-centring: the pointer was put back at the middle for the first time\n");
++                    }
++                }
++            }
+         }
+         else
+             lastTargetWindow = nil;
+@@ -2977,6 +3017,8 @@ int macdrv_set_cursor_position(CGPoint pos)
+     return ret;
+ }
+ 
++int macdrv_raw_moves_now;
++
+ /***********************************************************************
+  *              macdrv_clip_cursor
+  *
+@@ -3015,10 +3057,46 @@ int macdrv_clip_cursor(CGRect r)
+             }
+         }
+ 
++        if (clipping && hold_pointer)
++        {
++            static BOOL said;
++
++            /* Hold the pointer: a few points at the middle of what the program asked for.
++               Mouse moves are then all relative (handleMouseMove). */
++            rect = CGRectMake(floor(CGRectGetMidX(rect)) - 2, floor(CGRectGetMidY(rect)) - 2, 4, 4);
++            if (!said)
++            {
++                said = TRUE;
++                fprintf(stderr, "winemac: held pointer: on, the pointer stays at the middle of the clip (WINE_GLMT_HOLD_POINTER)\n");
++            }
++        }
++
+         if (clipping)
+             ret = [controller startClippingCursor:rect];
+         else
+             ret = [controller stopClippingCursor];
++
++        if (raw_mouse_moves && clipping && ret)
++        {
++            static BOOL said_raw;
++
++            if (!said_raw)
++            {
++                said_raw = TRUE;
++                fprintf(stderr, "winemac: raw mouse moves: on while the program clips the pointer (WINE_GLMT_RAW_MOUSE)\n");
++            }
++        }
++        if (recenter_pointer && clipping && ret)
++        {
++            static BOOL said_recenter;
++
++            if (!said_recenter)
++            {
++                said_recenter = TRUE;
++                fprintf(stderr, "winemac: pointer re-centring: on while the program clips the pointer (WINE_GLMT_RECENTER_POINTER)\n");
++            }
++        }
++        __atomic_store_n(&macdrv_raw_moves_now, raw_mouse_moves && clipping && ret, __ATOMIC_RELEASE);
+     });
+ 
+     return ret;
+diff --git a/dlls/winemac.drv/cocoa_gcmouse.m b/dlls/winemac.drv/cocoa_gcmouse.m
+index f48b4c41195..6f561af5e2d 100644
+--- a/dlls/winemac.drv/cocoa_gcmouse.m
++++ b/dlls/winemac.drv/cocoa_gcmouse.m
+@@ -49,6 +49,7 @@
+ static uint32_t gcmouse_last_move;
+ 
+ /* Main thread only. */
++static int gcmouse_count;  /* GameController mice connected now; atomic */
+ static BOOL gcmouse_started;
+ static dispatch_queue_t gcmouse_queue;
+ static NSMutableSet* gcmouse_mice;
+@@ -121,6 +122,7 @@ static void gcmouse_add(GCMouse* mouse)
+     GCMouseInput* input = [mouse mouseInput];
+ 
+     if (!input || [gcmouse_mice containsObject:mouse]) return;
++    __atomic_add_fetch(&gcmouse_count, 1, __ATOMIC_ACQ_REL);
+ 
+     TRACE("adding %s\n", [[mouse description] UTF8String]);
+     [gcmouse_mice addObject:mouse];
+@@ -134,6 +136,7 @@ static void gcmouse_add(GCMouse* mouse)
+ static void gcmouse_remove(GCMouse* mouse)
+ {
+     if (![gcmouse_mice containsObject:mouse]) return;
++    __atomic_sub_fetch(&gcmouse_count, 1, __ATOMIC_ACQ_REL);
+ 
+     TRACE("removing %s\n", [[mouse vendorName] UTF8String]);
+     [[mouse mouseInput] setMouseMovedHandler:nil];
+@@ -192,3 +195,16 @@ bool macdrv_gcmouse_covers_movement(unsigned long time)
+     /* A move from before the last GameController movement counts too. */
+     return last && (int32_t)((uint32_t)time - last) < GCMOUSE_COVER_MS;
+ }
++
++
++/***********************************************************************
++ *              macdrv_gcmouse_in_use
++ *
++ * Whether a GameController mouse is connected and has reported movement.
++ * Called on Wine threads.
++ */
++bool macdrv_gcmouse_in_use(void)
++{
++    return __atomic_load_n(&gcmouse_count, __ATOMIC_ACQUIRE) > 0 &&
++           __atomic_load_n(&gcmouse_last_move, __ATOMIC_ACQUIRE) != 0;
++}
+diff --git a/dlls/winemac.drv/glmt.c b/dlls/winemac.drv/glmt.c
+index 2aaa63361bb..ccbe2b1d22a 100644
+--- a/dlls/winemac.drv/glmt.c
++++ b/dlls/winemac.drv/glmt.c
+@@ -99,17 +99,14 @@ static struct glmt_drawable *impl_from_opengl_drawable(struct opengl_drawable *b
+  * WINE_GLMT_EXE names other programs (file names, separated by commas), WINE_GLMT=1 means
+  * every program and WINE_GLMT=0 none.
+  */
+-bool macdrv_glmt_wanted(void)
++/* Whether this process's program (its file name, whatever the case) is an item of the
++   comma-separated list. */
++bool macdrv_glmt_program_listed(const char *list)
+ {
+-    const char *value = getenv("WINE_GLMT"), *list = getenv("WINE_GLMT_EXE");
+     const WCHAR *appname, *p;
+     char name[MAX_PATH];
+     size_t len, i;
+ 
+-    if (value && !strcmp(value, "0")) return false;
+-    if (value && !strcmp(value, "1")) return true;
+-    if (!list || !*list) list = "quakelive_steam.exe";
+-
+     appname = RtlGetCurrentPeb()->ProcessParameters->ImagePathName.Buffer;
+     if ((p = wcsrchr(appname, '/'))) appname = p + 1;
+     if ((p = wcsrchr(appname, '\\'))) appname = p + 1;
+@@ -134,6 +131,18 @@ bool macdrv_glmt_wanted(void)
+     return false;
+ }
+ 
++bool macdrv_glmt_wanted(void)
++{
++    const char *value = getenv("WINE_GLMT"), *list = getenv("WINE_GLMT_EXE");
++
++    if (value && !strcmp(value, "0")) return false;
++    if (value && !strcmp(value, "1")) return true;
++    /* (the programs that are glmt's without being named; dlls/opengl32/unix_wgl.c has the same
++       list for the batches) */
++    if (!list || !*list) list = "quakelive_steam.exe,quake4.exe";
++    return macdrv_glmt_program_listed(list);
++}
++
+ static void glmt_host_log(const char *line)
+ {
+     MESSAGE("%s\n", line);
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index 9d4944a2eda..f27c8bf4196 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -332,6 +332,7 @@ extern void macdrv_ime_set_text(HWND hwnd, CFStringRef text, bool complete,
+ 
+ extern UINT macdrv_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, const struct opengl_driver_funcs **driver_funcs);
+ extern bool macdrv_glmt_wanted(void);
++extern bool macdrv_glmt_program_listed(const char *list);
+ extern UINT macdrv_glmt_init(const struct opengl_driver_funcs **driver_funcs, char *reason, size_t len);
+ extern UINT macdrv_egl_init(const struct opengl_funcs *opengl_funcs, const struct opengl_driver_funcs **driver_funcs,
+                             char *reason, size_t len);
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 58cf9bbf202..c7e60bea873 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -111,6 +111,10 @@
+ extern bool use_confinement_cursor_clipping;
+ extern bool cursor_clipping_locks_windows;
+ extern bool borderless_fullscreen_space;
++extern bool raw_mouse_moves;
++extern bool hold_pointer;
++extern bool recenter_pointer;
++extern int macdrv_raw_moves_now;  /* raw_mouse_moves and the pointer is clipped now; atomic */
+ extern bool use_precise_scrolling;
+ extern bool use_gcmouse;
+ extern bool ime_fallback_position_set;
+@@ -452,6 +456,7 @@ extern int macdrv_register_hot_key(WineEventQueue *queue, unsigned int vkey, uns
+                                    unsigned int keycode, unsigned int modifiers);
+ extern void macdrv_unregister_hot_key(WineEventQueue *queue, unsigned int vkey, unsigned int mod_flags);
+ extern bool macdrv_gcmouse_covers_movement(unsigned long time);
++extern bool macdrv_gcmouse_in_use(void);
+ 
+ 
+ /* window */
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index 5ac3620bc00..b20e3759ae4 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -50,6 +50,9 @@ bool allow_immovable_windows = true;
+ bool use_confinement_cursor_clipping = true;
+ bool cursor_clipping_locks_windows = true;
+ bool borderless_fullscreen_space = false;
++bool raw_mouse_moves = false;  /* WINE_GLMT_RAW_MOUSE, see setup_options */
++bool hold_pointer = false;     /* WINE_GLMT_HOLD_POINTER, see setup_options */
++bool recenter_pointer = false; /* WINE_GLMT_RECENTER_POINTER, see setup_options */
+ bool use_precise_scrolling = true;
+ bool use_gcmouse = false;  /* from compatdb, see setup_options */
+ /* Where the input method window goes, in client coordinates of the focus
+@@ -357,6 +360,37 @@ static void setup_options(void)
+     {
+         const char *value = getenv("WINE_GLMT_FULLSCREEN_SPACE");
+         if (value && *value) borderless_fullscreen_space = IS_OPTION_TRUE(value[0]);
++
++        /* Three settings for a program of glmt's that takes the mouse through the old
++           DirectInput (Quake 4), which reads it from a low-level hook and so sees the
++           movement of the Mac's pointer, macOS's speed and acceleration on it.  Each is
++           decided by the program's name: quake4.exe has the first two, every other program
++           none (Quake Live reads raw input and puts the pointer back itself).  One session
++           of Steam starts several games, so the session's environment cannot say it; a
++           variable is there to try the other way: 1 or 0 for this process, whatever its name.
++
++           WINE_GLMT_RAW_MOUSE: while the program clips the pointer, the movement of a
++           GameController mouse is delivered as the mouse move itself (the device's own
++           counts, what raw input gets), every mouse move is relative, and the pointer's
++           own move is left out while that mouse reports.
++
++           WINE_GLMT_RECENTER_POINTER: while the program clips the pointer and the
++           application is active, the Mac's pointer is put back at the middle of the clip
++           whenever it has strayed a quarter of the clip's size from it.  What a program
++           that calls SetCursorPos every frame gets (Quake Live does in raw mode), for one
++           that asks for a clip once and never moves the pointer again (dinput confines it
++           to the window less a pixel, so it reaches the Dock and the menu bar under a
++           full-screen window).
++
++           WINE_GLMT_HOLD_POINTER (no program by default): the Mac's pointer is confined to
++           a few points at the middle of the clip. */
++        raw_mouse_moves = recenter_pointer = macdrv_glmt_program_listed("quake4.exe");
++        value = getenv("WINE_GLMT_RECENTER_POINTER");
++        if (value && *value) recenter_pointer = IS_OPTION_TRUE(value[0]);
++        value = getenv("WINE_GLMT_RAW_MOUSE");
++        if (value && *value) raw_mouse_moves = IS_OPTION_TRUE(value[0]);
++        value = getenv("WINE_GLMT_HOLD_POINTER");
++        if (value && *value) hold_pointer = IS_OPTION_TRUE(value[0]);
+     }
+ 
+     if (!get_config_key(hkey, appkey, "UsePreciseScrolling", buffer, sizeof(buffer)))
+diff --git a/dlls/winemac.drv/mouse.c b/dlls/winemac.drv/mouse.c
+index d1d1065ebec..86b60e825ba 100644
+--- a/dlls/winemac.drv/mouse.c
++++ b/dlls/winemac.drv/mouse.c
+@@ -25,6 +25,8 @@
+ #endif
+ 
+ #include "config.h"
++
++#include <stdio.h>
+ #include "macdrv.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(cursor);
+@@ -129,6 +131,17 @@ static void send_mouse_input(HWND hwnd, WineWindow *cocoa_window, UINT flags, in
+     INPUT input;
+     BOOL covered = macdrv_gcmouse_covers_movement(time);
+ 
++    /* Raw mouse moves: Wine's cursor is moved by the device's counts, so the pointer's place
++       is not Wine's cursor's.  A button or the wheel must not carry that place: sent as an
++       absolute move, it reads as a jump of the distance between the two to a program that
++       takes differences of positions (the view snapped at every shot, 2026-11-23). */
++    if ((flags & MOUSEEVENTF_ABSOLUTE) && __atomic_load_n(&macdrv_raw_moves_now, __ATOMIC_ACQUIRE))
++    {
++        flags &= ~(MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE);
++        x = y = 0;
++        if (!flags) return;
++    }
++
+     input.type              = INPUT_MOUSE;
+     input.mi.dx             = x;
+     input.mi.dy             = y;
+@@ -940,6 +953,21 @@ void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
+     if (event->type == MOUSE_MOVED_ABSOLUTE)
+         flags |= MOUSEEVENTF_ABSOLUTE;
+ 
++    if (__atomic_load_n(&macdrv_raw_moves_now, __ATOMIC_ACQUIRE))
++    {
++        static int said;
++
++        /* Raw mouse moves: once a GameController mouse has reported movement, and while one
++           is connected, the move is the one macdrv_mouse_moved_raw sends, and the pointer's
++           own (macOS's speed and acceleration on it, and what a warp of the pointer leaves
++           in its next events) is never the program's movement, however long that mouse has
++           been still.  With no such mouse (a trackpad alone) the pointer moves the view as
++           before. */
++        if (macdrv_gcmouse_in_use()) return;
++        if (!__atomic_exchange_n(&said, 1, __ATOMIC_ACQ_REL))
++            fprintf(stderr, "winemac: raw mouse moves: a move from the Mac's pointer (no GameController mouse reported it)\n");
++    }
++
+     send_mouse_input(hwnd, event->window, flags, event->mouse_moved.x, event->mouse_moved.y,
+                      0, event->mouse_moved.drag, event->mouse_moved.time_ms);
+ }
+@@ -966,6 +994,21 @@ void macdrv_mouse_moved_raw(HWND hwnd, const macdrv_event *event)
+     raw.data[0].y = event->mouse_moved.y;
+     input.mi.time = event->mouse_moved.time_ms;
+ 
++    if (__atomic_load_n(&macdrv_raw_moves_now, __ATOMIC_ACQUIRE))
++    {
++        static int said;
++
++        /* Raw mouse moves: the device's counts are the mouse move too (a relative one, sent
++           at once), for a program that reads the mouse through a hook and not as raw input.
++           SEND_HWMSG_RAWINPUT below keeps the server from making raw input of this move a
++           second time: that is what the raw frame is for. */
++        input.mi.dx = event->mouse_moved.x;
++        input.mi.dy = event->mouse_moved.y;
++        input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE;
++        if (!__atomic_exchange_n(&said, 1, __ATOMIC_ACQ_REL))
++            fprintf(stderr, "winemac: raw mouse moves: the moves are a GameController mouse's own counts\n");
++    }
++
+     NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, (LPARAM)&raw);
+ }
+ 

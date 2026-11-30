@@ -6,45 +6,11 @@
 
 #include "api.h"
 #include "internal.h"
+#include "check.h"
 #include "record.h"
 
-static int failures, checks;
-static const char *current_test;
-
-#define CHECK(cond) \
-    do \
-    { \
-        checks++; \
-        if (!(cond)) \
-        { \
-            failures++; \
-            printf("FAIL %s (%s:%d): %s\n", current_test, __FILE__, __LINE__, #cond); \
-        } \
-    } while (0)
-
-#define CHECK_EQ(a, b) \
-    do \
-    { \
-        long long a_ = (long long)(a), b_ = (long long)(b); \
-        checks++; \
-        if (a_ != b_) \
-        { \
-            failures++; \
-            printf("FAIL %s (%s:%d): %s is %lld, expected %lld\n", current_test, __FILE__, __LINE__, #a, a_, b_); \
-        } \
-    } while (0)
-
-#define CHECK_NEAR(a, b) \
-    do \
-    { \
-        double a_ = (double)(a), b_ = (double)(b); \
-        checks++; \
-        if (fabs(a_ - b_) > 1e-4) \
-        { \
-            failures++; \
-            printf("FAIL %s (%s:%d): %s is %g, expected %g\n", current_test, __FILE__, __LINE__, #a, a_, b_); \
-        } \
-    } while (0)
+int failures, checks;
+const char *current_test;
 
 /* ---- a context on a fresh recording backend ---- */
 
@@ -684,6 +650,118 @@ static void test_textures(void)
     end();
 }
 
+/* What ezQuake's classic renderer asks beyond id Tech 3: a texture read back (its atlas of HUD
+ * pictures), a level's size, lightmaps as GL_BGRA in the packed type that is bytes in memory, the
+ * GL_BLEND environment for its inverted lightmaps, a piece of the framebuffer into a texture
+ * (bloom), and fog calls that must at least be there. */
+static void test_texture_readback(void)
+{
+    static const uint8_t two_by_two[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    static const uint8_t bgra[4] = {30, 20, 10, 40};
+    uint8_t out[32];
+    GLint value = -1;
+
+    /* (all of it is ezQuake's alone: test_game.c has what the other games get) */
+    glmt_set_program_name("ezQuake");
+    begin("texture read-back", 1 << 20);
+    glmt_glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glmt_glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glmt_glEnable(GL_TEXTURE_2D);
+    glmt_glEnableClientState(GL_VERTEX_ARRAY);
+    glmt_glVertexPointer(3, GL_FLOAT, 16, quad_xyz);
+    glmt_glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glmt_glTexCoordPointer(2, GL_FLOAT, 0, quad_st);
+
+    /* before the first draw: from the upload that waits */
+    glmt_glBindTexture(GL_TEXTURE_2D, 50);
+    glmt_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, two_by_two);
+    glmt_glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &value);
+    CHECK_EQ(value, 2);
+    glmt_glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &value);
+    CHECK_EQ(value, 2);
+    glmt_glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &value);
+    CHECK_EQ(value, GL_RGBA8);
+    glmt_glGetTexLevelParameteriv(GL_TEXTURE_2D, 1, GL_TEXTURE_WIDTH, &value);
+    CHECK_EQ(value, 0); /* a level that is not there */
+    memset(out, 0xee, sizeof(out));
+    glmt_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, out);
+    CHECK(!memcmp(out, two_by_two, 16));
+    CHECK_EQ(out[16], 0xee);
+
+    /* after it: from the backend, in the format asked for */
+    glmt_glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, quad_indices);
+    flush();
+    CHECK(rec->draws[0].d.texture[0] != 0);
+    memset(out, 0xee, sizeof(out));
+    glmt_glGetTexImage(GL_TEXTURE_2D, 0, GL_BGR, GL_UNSIGNED_BYTE, out);
+    CHECK_EQ(out[0], 3);
+    CHECK_EQ(out[1], 2);
+    CHECK_EQ(out[2], 1);
+    CHECK_EQ(out[3], 7); /* the second pixel: three bytes each */
+    CHECK_EQ(out[12], 0xee);
+    glmt_glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &value);
+    CHECK_EQ(value, 2);
+    CHECK_EQ(glmt_glGetError(), GL_NO_ERROR);
+    /* no texture bound, a format glmt does not give */
+    glmt_glGetTexImage(GL_TEXTURE_2D, 5, GL_RGBA, GL_UNSIGNED_BYTE, out);
+    CHECK_EQ(glmt_glGetError(), GL_INVALID_OPERATION);
+    glmt_glGetTexImage(GL_TEXTURE_2D, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, out);
+    CHECK_EQ(glmt_glGetError(), GL_INVALID_ENUM);
+
+    /* a lightmap as ezQuake uploads it: GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, into a level that
+     * is in the backend */
+    glmt_glTexSubImage2D(GL_TEXTURE_2D, 0, 1, 1, 1, 1, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, bgra);
+    CHECK_EQ(glmt_glGetError(), GL_NO_ERROR);
+    glmt_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, out);
+    CHECK_EQ(out[12], 10);
+    CHECK_EQ(out[13], 20);
+    CHECK_EQ(out[14], 30);
+    CHECK_EQ(out[15], 40);
+    /* that packed type with three components is not bytes */
+    glmt_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 1, 1, 0, GL_RGB, GL_UNSIGNED_INT_8_8_8_8_REV, bgra);
+    CHECK_EQ(glmt_glGetError(), GL_INVALID_ENUM);
+
+    /* the framebuffer into the texture: the recorder's pixel (x, y) is (x, y, 7, 255) */
+    glmt_glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 1, 0, 100, 50, 1, 2);
+    CHECK_EQ(glmt_glGetError(), GL_NO_ERROR);
+    glmt_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, out);
+    CHECK_EQ(out[4], 100); /* (1, 0) */
+    CHECK_EQ(out[5], 50);
+    CHECK_EQ(out[6], 7);
+    CHECK_EQ(out[12], 100); /* (1, 1): the framebuffer's next row up */
+    CHECK_EQ(out[13], 51);
+    CHECK_EQ(out[0], 1); /* (0, 0) is untouched */
+    glmt_glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 1, 1, 0, 0, 2, 2);
+    CHECK_EQ(glmt_glGetError(), GL_INVALID_VALUE);
+
+    /* the environments */
+    glmt_glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_BLEND);
+    glmt_glGetTexEnviv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, &value);
+    CHECK_EQ(value, GL_BLEND);
+    glmt_glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, quad_indices);
+    flush();
+    CHECK_EQ(uniforms_of(&rec->draws[rec->draw_count - 1])->tex_env[0], GLMT_ENV_BLEND);
+
+    /* fog is taken without an error, and draws go on */
+    static const GLfloat fog_color[4] = {0.5f, 0.5f, 0.5f, 1.0f};
+    glmt_glEnable(GL_FOG);
+    glmt_glFogi(0x0B65, 0x2601); /* GL_FOG_MODE, GL_LINEAR */
+    glmt_glFogf(0x0B63, 1.0f);
+    glmt_glFogfv(0x0B66, fog_color);
+    CHECK_EQ(glmt_glGetError(), GL_NO_ERROR);
+    /* asked at start; no multisampling */
+    value = -1;
+    glmt_glGetIntegerv(GL_MAX_SAMPLES, &value);
+    CHECK_EQ(value, 0);
+    CHECK_EQ(glmt_glGetError(), GL_NO_ERROR);
+    CHECK(glmt_get_proc_address("glGetTexImage") == (void *)glmt_glGetTexImage);
+    CHECK(glmt_get_proc_address("glFogf") == (void *)glmt_glFogf);
+    end();
+    /* the tests after this one run as a program without a name */
+    glmt_set_program_name(NULL);
+    glmt_game_select();
+}
+
 /* A screenshot as id Tech 3 takes it: GL_RGB with the default pack alignment of 4. */
 static void test_read_pixels(void)
 {
@@ -815,9 +893,14 @@ int main(void)
     test_unlocked_range();
     test_arena_overflow();
     test_textures();
+    test_texture_readback();
     test_read_pixels();
     test_overlay();
     test_swap();
+    test_games();
+    test_arb_programs();
+    test_idtech4();
+    test_idtech2();
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

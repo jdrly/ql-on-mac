@@ -35,7 +35,32 @@ void glmt_draw_init(struct glmt_context *c)
     }
     c->imm_position = malloc(GLMT_IMMEDIATE_VERTICES * sizeof(*c->imm_position));
     c->imm_color = malloc(GLMT_IMMEDIATE_VERTICES * sizeof(*c->imm_color));
+    c->imm_capacity = GLMT_IMMEDIATE_VERTICES;
     c->copy_serial = 1;
+}
+
+/* Room for more vertices between glBegin and glEnd: twice as many, up to GLMT_IMMEDIATE_MAX. Quake
+ * II draws all its particles in one glBegin, three vertices each and up to 4,096 of them. Only for
+ * the games that have GLMT_FEATURE_IMMEDIATE_GROWS: for the others GLMT_IMMEDIATE_VERTICES is the
+ * limit it always was. False: there is no more room, and the buffers are as they were. */
+static bool imm_grow(struct glmt_context *c)
+{
+    uint32_t capacity = c->imm_capacity * 2;
+    void *memory;
+
+    if (!glmt_has(GLMT_FEATURE_IMMEDIATE_GROWS) || capacity > GLMT_IMMEDIATE_MAX) return false;
+    /* (each buffer on its own: one that could not grow keeps its old size, and the capacity stays) */
+    if (!(memory = realloc(c->imm_position, capacity * sizeof(*c->imm_position)))) return false;
+    c->imm_position = memory;
+    if (!(memory = realloc(c->imm_color, capacity * sizeof(*c->imm_color)))) return false;
+    c->imm_color = memory;
+    for (int u = 0; u < GLMT_MAX_TEX_UNITS; u++)
+    {
+        if (!(memory = realloc(c->imm_texcoord[u], capacity * sizeof(*c->imm_texcoord[u])))) return false;
+        c->imm_texcoord[u] = memory;
+    }
+    c->imm_capacity = capacity;
+    return true;
 }
 
 void glmt_draw_destroy(struct glmt_context *c)
@@ -100,6 +125,7 @@ static uint32_t tex_env_key(GLenum mode)
     case GL_REPLACE: return GLMT_ENV_REPLACE;
     case GL_DECAL: return GLMT_ENV_DECAL;
     case GL_ADD: return GLMT_ENV_ADD;
+    case GL_BLEND: return GLMT_ENV_BLEND;
     default: return GLMT_ENV_MODULATE;
     }
 }
@@ -150,63 +176,94 @@ static bool update_uniforms(struct glmt_context *c, bool has_color, uint32_t uni
     return true;
 }
 
-/* The draw packet for the streams, with the state of this moment and the uniforms update_uniforms
- * left. units: bit u is set if unit u draws with a texture. */
-static void emit_draw(struct glmt_context *c, enum glmt_primitive primitive, const struct streams *s, uint32_t units)
+/* The state of this moment as the keys a draw packet carries: what both kinds of packet share. */
+void glmt_draw_state(struct glmt_context *c, struct glmt_draw_keys *k)
 {
-    struct glmt_cmd_draw *d;
-
-    if (!(d = glmt_packet(c, GLMT_CMD_DRAW, sizeof(*d)))) return;
-
-    d->pipeline = color_mask_bits(c) << GLMT_PIPE_MASK_SHIFT;
-    if (c->alpha_test && c->alpha_func != GL_ALWAYS) d->pipeline |= GLMT_PIPE_ALPHA_TEST;
-    if (c->clip_plane0) d->pipeline |= GLMT_PIPE_CLIP_PLANE;
-    if (s->color != GLMT_NO_OFFSET) d->pipeline |= GLMT_PIPE_HAS_COLOR;
-    if (units & 1u) d->pipeline |= GLMT_PIPE_HAS_TC0;
-    if (units & 2u) d->pipeline |= GLMT_PIPE_HAS_TC1;
+    k->pipeline = color_mask_bits(c) << GLMT_PIPE_MASK_SHIFT;
     if (c->blend)
-        d->pipeline |= GLMT_PIPE_BLEND | blend_factor(c->blend_src) << GLMT_PIPE_SRC_SHIFT |
+        k->pipeline |= GLMT_PIPE_BLEND | blend_factor(c->blend_src) << GLMT_PIPE_SRC_SHIFT |
                        blend_factor(c->blend_dst) << GLMT_PIPE_DST_SHIFT;
 
-    d->depth = 0;
+    k->depth = 0;
     if (c->depth_test)
-        d->depth = GLMT_DEPTH_TEST | (c->depth_func - GL_NEVER) << GLMT_DEPTH_FUNC_SHIFT |
+        k->depth = GLMT_DEPTH_TEST | (c->depth_func - GL_NEVER) << GLMT_DEPTH_FUNC_SHIFT |
                    (c->depth_mask ? GLMT_DEPTH_WRITE : 0);
 
-    d->stencil = 0;
-    d->stencil_ref = 0;
+    k->stencil = 0;
+    k->stencil_ref = 0;
+    k->stencil_back = 0;
+    k->stencil_back_ref = 0;
+    if (c->stencil_test && c->stencil_two_side && c->surface && c->surface->format.stencil_bits)
+    {
+        k->stencil_back = GLMT_STENCIL_TEST | (c->stencil_back_func - GL_NEVER) << GLMT_STENCIL_FUNC_SHIFT |
+                          stencil_op(c->stencil_back_sfail) << GLMT_STENCIL_SFAIL_SHIFT |
+                          stencil_op(c->stencil_back_zfail) << GLMT_STENCIL_ZFAIL_SHIFT |
+                          stencil_op(c->stencil_back_zpass) << GLMT_STENCIL_ZPASS_SHIFT |
+                          (c->stencil_back_value_mask & 0xffu) << GLMT_STENCIL_READ_MASK_SHIFT |
+                          (c->stencil_back_write_mask & 0xffu) << GLMT_STENCIL_WRITE_MASK_SHIFT;
+        k->stencil_back_ref = (uint32_t)c->stencil_back_ref & 0xffu;
+    }
     if (c->stencil_test && c->surface && c->surface->format.stencil_bits)
     {
-        d->stencil = GLMT_STENCIL_TEST | (c->stencil_func - GL_NEVER) << GLMT_STENCIL_FUNC_SHIFT |
+        k->stencil = GLMT_STENCIL_TEST | (c->stencil_func - GL_NEVER) << GLMT_STENCIL_FUNC_SHIFT |
                      stencil_op(c->stencil_sfail) << GLMT_STENCIL_SFAIL_SHIFT |
                      stencil_op(c->stencil_zfail) << GLMT_STENCIL_ZFAIL_SHIFT |
                      stencil_op(c->stencil_zpass) << GLMT_STENCIL_ZPASS_SHIFT |
                      (c->stencil_value_mask & 0xffu) << GLMT_STENCIL_READ_MASK_SHIFT |
                      (c->stencil_write_mask & 0xffu) << GLMT_STENCIL_WRITE_MASK_SHIFT;
-        d->stencil_ref = (uint32_t)c->stencil_ref & 0xffu;
+        k->stencil_ref = (uint32_t)c->stencil_ref & 0xffu;
     }
 
-    d->raster = 0;
+    k->raster = 0;
     if (c->cull_face)
     {
-        if (c->cull_mode != GL_BACK) d->raster |= GLMT_RASTER_CULL_FRONT;
-        if (c->cull_mode != GL_FRONT) d->raster |= GLMT_RASTER_CULL_BACK;
+        if (c->cull_mode != GL_BACK) k->raster |= GLMT_RASTER_CULL_FRONT;
+        if (c->cull_mode != GL_FRONT) k->raster |= GLMT_RASTER_CULL_BACK;
     }
-    if (c->front_face == GL_CW) d->raster |= GLMT_RASTER_FRONT_CW;
-    if (c->polygon_mode == GL_LINE) d->raster |= GLMT_RASTER_LINES;
-    if (c->scissor_test) d->raster |= GLMT_RASTER_SCISSOR;
-    d->depth_bias_factor = d->depth_bias_units = 0.0f;
+    if (c->front_face == GL_CW) k->raster |= GLMT_RASTER_FRONT_CW;
+    if (c->polygon_mode == GL_LINE) k->raster |= GLMT_RASTER_LINES;
+    if (c->scissor_test) k->raster |= GLMT_RASTER_SCISSOR;
+    k->depth_bias_factor = k->depth_bias_units = 0.0f;
     if (c->polygon_offset_fill && (c->polygon_offset_factor != 0.0f || c->polygon_offset_units != 0.0f))
     {
-        d->raster |= GLMT_RASTER_DEPTH_BIAS;
-        d->depth_bias_factor = c->polygon_offset_factor;
-        d->depth_bias_units = c->polygon_offset_units;
+        k->raster |= GLMT_RASTER_DEPTH_BIAS;
+        k->depth_bias_factor = c->polygon_offset_factor;
+        k->depth_bias_units = c->polygon_offset_units;
     }
 
-    memcpy(d->viewport, c->viewport, sizeof(d->viewport));
-    d->depth_range[0] = (float)c->depth_near;
-    d->depth_range[1] = (float)c->depth_far;
-    memcpy(d->scissor, c->scissor, sizeof(d->scissor));
+    memcpy(k->viewport, c->viewport, sizeof(k->viewport));
+    k->depth_range[0] = (float)c->depth_near;
+    k->depth_range[1] = (float)c->depth_far;
+    memcpy(k->scissor, c->scissor, sizeof(k->scissor));
+}
+
+/* The draw packet for the streams, with the state of this moment and the uniforms update_uniforms
+ * left. units: bit u is set if unit u draws with a texture. */
+static void emit_draw(struct glmt_context *c, enum glmt_primitive primitive, const struct streams *s, uint32_t units)
+{
+    struct glmt_cmd_draw *d;
+    struct glmt_draw_keys k;
+
+    if (!(d = glmt_packet(c, GLMT_CMD_DRAW, sizeof(*d)))) return;
+
+    glmt_draw_state(c, &k);
+    d->pipeline = k.pipeline;
+    if (c->alpha_test && c->alpha_func != GL_ALWAYS) d->pipeline |= GLMT_PIPE_ALPHA_TEST;
+    if (c->clip_plane0) d->pipeline |= GLMT_PIPE_CLIP_PLANE;
+    if (s->color != GLMT_NO_OFFSET) d->pipeline |= GLMT_PIPE_HAS_COLOR;
+    if (units & 1u) d->pipeline |= GLMT_PIPE_HAS_TC0;
+    if (units & 2u) d->pipeline |= GLMT_PIPE_HAS_TC1;
+    d->depth = k.depth;
+    d->stencil = k.stencil;
+    d->stencil_ref = k.stencil_ref;
+    d->stencil_back = k.stencil_back;
+    d->stencil_back_ref = k.stencil_back_ref;
+    d->raster = k.raster;
+    d->depth_bias_factor = k.depth_bias_factor;
+    d->depth_bias_units = k.depth_bias_units;
+    memcpy(d->viewport, k.viewport, sizeof(d->viewport));
+    memcpy(d->depth_range, k.depth_range, sizeof(d->depth_range));
+    memcpy(d->scissor, k.scissor, sizeof(d->scissor));
 
     for (int i = 0; i < GLMT_MAX_TEX_UNITS; i++)
     {
@@ -237,7 +294,8 @@ static uint32_t textured_units(struct glmt_context *c)
     for (int i = 0; i < GLMT_MAX_TEX_UNITS; i++)
     {
         struct glmt_tex_unit *unit = &c->unit[i];
-        if (unit->enabled && unit->texture && glmt_texture_realize(c, unit->texture)) units |= 1u << i;
+        struct glmt_texture *t = unit->enabled ? glmt_unit_texture(c, unit) : NULL;
+        if (t && glmt_texture_realize(c, t)) units |= 1u << i;
     }
     return units;
 }
@@ -322,16 +380,45 @@ static void copy_texcoords(float *out, const struct glmt_array *a, uint32_t firs
 
 enum stream_kind { STREAM_POSITION, STREAM_COLOR, STREAM_TEXCOORD };
 
+/* The texture matrix of a unit if it is to be applied to the unit's texture coordinates: the game
+ * has GLMT_FEATURE_TEXTURE_MATRIX and the matrix is not the identity. NULL otherwise, which is
+ * every draw of a game that leaves the matrix alone. */
+static const float *texture_transform(const struct glmt_context *c, int unit)
+{
+    static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const float *m;
+
+    if (!glmt_has(GLMT_FEATURE_TEXTURE_MATRIX)) return NULL;
+    m = glmt_top(&c->texture_matrix[unit]);
+    for (int i = 0; i < 16; i++)
+        if (m[i] != identity[i]) return m;
+    return NULL;
+}
+
+/* count coordinates (s, t, 0, 1) times the matrix, in place. The stream has two components, so
+ * the result's q is taken as 1: a projective texture matrix is not drawn right. */
+static void transform_texcoords(float *st, uint32_t count, const float *m)
+{
+    for (uint32_t i = 0; i < count; i++, st += 2)
+    {
+        float s = st[0], t = st[1];
+        st[0] = m[0] * s + m[4] * t + m[12];
+        st[1] = m[1] * s + m[5] * t + m[13];
+    }
+}
+
 /* The arena copy of count vertices of an array from first: a new one, or the one made earlier under
- * this lock. GLMT_NO_OFFSET if the arena has no room. */
+ * this lock. transform: a texture matrix for a stream of texture coordinates, or NULL; a copy made
+ * with one is this draw's only (the matrix may differ at the next draw of the lock).
+ * GLMT_NO_OFFSET if the arena has no room. */
 static uint32_t array_stream(struct glmt_context *c, struct glmt_array *a, enum stream_kind kind, uint32_t first,
-                             uint32_t count)
+                             uint32_t count, const float *transform)
 {
     static const uint32_t strides[] = {GLMT_POSITION_STRIDE, GLMT_COLOR_STRIDE, GLMT_TEXCOORD_STRIDE};
     uint32_t offset;
     void *memory;
 
-    if (a->compiled && a->copy_serial == c->copy_serial) return a->copy_offset;
+    if (a->compiled && a->copy_serial == c->copy_serial && !transform) return a->copy_offset;
     if (!(memory = glmt_arena(c, count * strides[kind], ARENA_ALIGN, &offset))) return GLMT_NO_OFFSET;
     switch (kind)
     {
@@ -340,12 +427,48 @@ static uint32_t array_stream(struct glmt_context *c, struct glmt_array *a, enum 
     case STREAM_TEXCOORD: copy_texcoords(memory, a, first, count); break;
     }
     c->stats.arena_bytes += count * strides[kind];
-    if (a->compiled)
+    if (transform) transform_texcoords(memory, count, transform);
+    else if (a->compiled)
     {
         /* glmt_arena may have opened a new arena, which changed the serial: read it now. */
         a->copy_serial = c->copy_serial;
         a->copy_offset = offset;
     }
+    return offset;
+}
+
+/* (id Tech 4 only: id Tech 3 leaves the texture matrix alone) The unit's texture matrix if the game
+ * set one, NULL while it is the identity. */
+static const float *texture_matrix_of(const struct glmt_context *c, int unit)
+{
+    static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const float *m;
+
+    if (!glmt_has(GLMT_FEATURE_IDTECH4)) return NULL;
+    m = c->texture_matrix[unit].m[c->texture_matrix[unit].depth];
+    return memcmp(m, identity, sizeof(identity)) ? m : NULL;
+}
+
+/* A unit's texture coordinates through its texture matrix (s and t of a coordinate with r 0 and
+ * q 1, which is what the game's scrolled, scaled and turned stages are): always a copy of its own. */
+static uint32_t matrix_texcoords(struct glmt_context *c, int unit, const float *m, uint32_t first, uint32_t count)
+{
+    const struct glmt_array *a = &c->unit[unit].array;
+    uint32_t offset;
+    float *out = glmt_arena(c, count * GLMT_TEXCOORD_STRIDE, ARENA_ALIGN, &offset);
+
+    if (!out) return GLMT_NO_OFFSET;
+    if (a->enabled && a->pointer) copy_texcoords(out, a, first, count);
+    else
+        for (uint32_t i = 0; i < count; i++) out[i * 2] = c->unit[unit].texcoord[0], out[i * 2 + 1] = c->unit[unit].texcoord[1];
+    for (uint32_t i = 0; i < count; i++, out += 2)
+    {
+        float s = out[0], t = out[1];
+
+        out[0] = m[0] * s + m[4] * t + m[12];
+        out[1] = m[1] * s + m[5] * t + m[13];
+    }
+    c->stats.arena_bytes += count * GLMT_TEXCOORD_STRIDE;
     return offset;
 }
 
@@ -356,8 +479,12 @@ static uint32_t constant_texcoords(struct glmt_context *c, int unit, uint32_t co
     uint32_t offset;
     float *out = glmt_arena(c, count * GLMT_TEXCOORD_STRIDE, ARENA_ALIGN, &offset);
 
+    const float *transform = texture_transform(c, unit);
+    float st[2] = {c->unit[unit].texcoord[0], c->unit[unit].texcoord[1]};
+
     if (!out) return GLMT_NO_OFFSET;
-    for (uint32_t i = 0; i < count; i++, out += 2) out[0] = c->unit[unit].texcoord[0], out[1] = c->unit[unit].texcoord[1];
+    if (transform) transform_texcoords(st, 1, transform);
+    for (uint32_t i = 0; i < count; i++, out += 2) out[0] = st[0], out[1] = st[1];
     return offset;
 }
 
@@ -439,12 +566,31 @@ static uint32_t generated_indices(struct glmt_context *c, GLenum mode, uint32_t 
 /* Draws vertices [first, first + count) of the enabled arrays. indices: count index_count of
  * index_type, or NULL to draw the vertices in order. */
 static void draw_arrays(struct glmt_context *c, GLenum mode, uint32_t first, uint32_t count, const void *indices,
-                        GLenum index_type, uint32_t index_count)
+                        GLenum index_type, uint32_t index_count);
+
+static void draw_client_arrays(struct glmt_context *c, GLenum mode, uint32_t first, uint32_t count, const void *indices,
+                               GLenum index_type, uint32_t index_count)
 {
     enum glmt_primitive primitive = GLMT_PRIM_TRIANGLES;
     bool native = native_primitive(mode, &primitive);
     uint32_t units;
 
+    /* (id Tech 4 only: the flags are no capability of another game's) A draw under a vertex or a
+     * fragment program goes into the game's own packet. Where that can not be made (a program the
+     * backend did not take, a combination without a path yet) the draw is counted and left out:
+     * drawn with fixed function it would be a wrong picture and a wrong depth. */
+    if (c->vertex_program || c->fragment_program)
+    {
+        if (!glmt_idtech4_draw_program(c, mode, first, count, indices, index_type, index_count)) c->program_draws++;
+        return;
+    }
+    if (glmt_has(GLMT_FEATURE_IDTECH4)) glmt_idtech4_texgen_note(c);
+    /* (id Tech 4 only) A cube map on unit 0 without a program is the game's sky. */
+    if (glmt_has(GLMT_FEATURE_IDTECH4) && c->unit[0].cube_map)
+    {
+        if (!glmt_idtech4_draw_cube(c, mode, first, count, indices, index_type, index_count)) c->program_draws++;
+        return;
+    }
     if (!count || !c->vertex_array.enabled || !c->vertex_array.pointer || !array_types_ok(c)) return;
     if (indices && !native)
     {
@@ -464,20 +610,24 @@ static void draw_arrays(struct glmt_context *c, GLenum mode, uint32_t first, uin
 
         if (ok)
         {
-            s.position = array_stream(c, &c->vertex_array, STREAM_POSITION, first, count);
+            s.position = array_stream(c, &c->vertex_array, STREAM_POSITION, first, count, NULL);
             ok = s.position != GLMT_NO_OFFSET;
         }
         if (ok && has_color)
         {
-            s.color = array_stream(c, &c->color_array, STREAM_COLOR, first, count);
+            s.color = array_stream(c, &c->color_array, STREAM_COLOR, first, count, NULL);
             ok = s.color != GLMT_NO_OFFSET;
         }
         for (int u = 0; ok && u < GLMT_MAX_TEX_UNITS; u++)
         {
             struct glmt_array *a = &c->unit[u].array;
+            const float *matrix;
+
             s.texcoord[u] = GLMT_NO_OFFSET;
             if (!(units & (1u << u))) continue;
-            if (a->enabled && a->pointer) s.texcoord[u] = array_stream(c, a, STREAM_TEXCOORD, first, count);
+            if ((matrix = texture_matrix_of(c, u))) s.texcoord[u] = matrix_texcoords(c, u, matrix, first, count);
+            else if (a->enabled && a->pointer)
+                s.texcoord[u] = array_stream(c, a, STREAM_TEXCOORD, first, count, texture_transform(c, u));
             else s.texcoord[u] = constant_texcoords(c, u, count);
             ok = s.texcoord[u] != GLMT_NO_OFFSET;
         }
@@ -515,6 +665,7 @@ static void draw_arrays(struct glmt_context *c, GLenum mode, uint32_t first, uin
 static void set_color(float r, float g, float b, float a)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)r, (double)g, (double)b, (double)a);
     c->color[0] = r;
     c->color[1] = g;
     c->color[2] = b;
@@ -590,10 +741,9 @@ static void imm_vertex(struct glmt_context *c, float x, float y, float z)
     uint32_t i = c->imm_count;
 
     if (!c->in_begin) return;
-    if (i >= GLMT_IMMEDIATE_VERTICES)
+    if (i >= c->imm_capacity && !imm_grow(c))
     {
-        GLMT_LOG_ONCE("glmt: more than %d vertices between glBegin and glEnd, the rest is dropped",
-                      GLMT_IMMEDIATE_VERTICES);
+        GLMT_LOG_ONCE("glmt: more than %u vertices between glBegin and glEnd, the rest is dropped", c->imm_capacity);
         return;
     }
     c->imm_position[i][0] = x;
@@ -767,7 +917,12 @@ void glmt_glEnd(void)
             s.texcoord[u] = GLMT_NO_OFFSET;
             if (!(units & (1u << u))) continue;
             if ((ok = (memory = glmt_arena(c, count * GLMT_TEXCOORD_STRIDE, ARENA_ALIGN, &s.texcoord[u])) != NULL))
+            {
+                /* (the matrix of this moment, as for arrays: OpenGL's is the one at each glVertex) */
+                const float *transform = texture_transform(c, u);
                 memcpy(memory, c->imm_texcoord[u], (size_t)count * GLMT_TEXCOORD_STRIDE);
+                if (transform) transform_texcoords(memory, count, transform);
+            }
         }
         if (ok && !native)
         {
@@ -789,6 +944,7 @@ static struct glmt_array *client_array(struct glmt_context *c, GLenum array)
     case GL_VERTEX_ARRAY: return &c->vertex_array;
     case GL_COLOR_ARRAY: return &c->color_array;
     case GL_TEXTURE_COORD_ARRAY: return &c->unit[c->client_unit].array;
+    case GL_NORMAL_ARRAY: return glmt_has(GLMT_FEATURE_IDTECH4) ? &c->normal_array : NULL;
     default: return NULL;
     }
 }
@@ -796,6 +952,8 @@ static struct glmt_array *client_array(struct glmt_context *c, GLenum array)
 void glmt_glEnableClientState(GLenum array)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)array);
+    GLMT_TRACE_ARGS("array 0x%04x, unit %d", array, c->client_unit);
     struct glmt_array *a = client_array(c, array);
     /* Normals, indices and edge flags have nothing to feed in glmt. */
     if (a) a->enabled = true;
@@ -804,6 +962,8 @@ void glmt_glEnableClientState(GLenum array)
 void glmt_glDisableClientState(GLenum array)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)array);
+    GLMT_TRACE_ARGS("array 0x%04x, unit %d", array, c->client_unit);
     struct glmt_array *a = client_array(c, array);
     if (!a) return;
     a->enabled = false;
@@ -813,7 +973,8 @@ void glmt_glDisableClientState(GLenum array)
 void glmt_glClientActiveTexture(GLenum texture)
 {
     GLMT_CONTEXT();
-    if (texture < GL_TEXTURE0 || texture >= GL_TEXTURE0 + GLMT_MAX_TEX_UNITS)
+    GLMT_HASH((double)texture);
+    if (texture < GL_TEXTURE0 || texture >= GL_TEXTURE0 + (GLenum)glmt_game->tex_units)
     {
         glmt_set_error(c, GL_INVALID_ENUM);
         return;
@@ -829,6 +990,7 @@ static void set_pointer(struct glmt_array *a, GLint size, GLenum type, GLsizei s
     a->type = type;
     a->stride = stride;
     a->pointer = pointer;
+    a->buffer = glmt_current->bound_buffer[0]; /* (0 for every game without buffer objects) */
     /* New contents, even at an address seen before: the copy made under the lock is not this. */
     a->compiled = false;
 }
@@ -836,6 +998,7 @@ static void set_pointer(struct glmt_array *a, GLint size, GLenum type, GLsizei s
 void glmt_glVertexPointer(GLint size, GLenum type, GLsizei stride, const void *pointer)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)size, (double)type, (double)stride, (double)(uintptr_t)pointer);
     if (size < 2 || size > 4 || stride < 0)
     {
         glmt_set_error(c, GL_INVALID_VALUE);
@@ -847,6 +1010,7 @@ void glmt_glVertexPointer(GLint size, GLenum type, GLsizei stride, const void *p
 void glmt_glColorPointer(GLint size, GLenum type, GLsizei stride, const void *pointer)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)size, (double)type, (double)stride, (double)(uintptr_t)pointer);
     if (size < 3 || size > 4 || stride < 0)
     {
         glmt_set_error(c, GL_INVALID_VALUE);
@@ -858,6 +1022,8 @@ void glmt_glColorPointer(GLint size, GLenum type, GLsizei stride, const void *po
 void glmt_glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const void *pointer)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)size, (double)type, (double)stride, (double)(uintptr_t)pointer);
+    GLMT_TRACE_ARGS("size %d, type 0x%04x, stride %d, unit %d", size, type, stride, c->client_unit);
     if (size < 1 || size > 4 || stride < 0)
     {
         glmt_set_error(c, GL_INVALID_VALUE);
@@ -869,14 +1035,15 @@ void glmt_glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const void 
 void glmt_glNormalPointer(GLenum type, GLsizei stride, const void *pointer)
 {
     GLMT_CONTEXT();
-    (void)type;
-    (void)stride;
-    (void)pointer;
+    GLMT_HASH((double)type, (double)stride, (double)(uintptr_t)pointer);
+    /* (read by id Tech 4's programs only: nothing else draws with a normal) */
+    if (glmt_has(GLMT_FEATURE_IDTECH4)) set_pointer(&c->normal_array, 3, type, stride, pointer);
 }
 
 void glmt_glLockArraysEXT(GLint first, GLsizei count)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)first, (double)count);
     if (first < 0 || count <= 0)
     {
         glmt_set_error(c, GL_INVALID_VALUE);
@@ -888,30 +1055,37 @@ void glmt_glLockArraysEXT(GLint first, GLsizei count)
     c->copy_serial++;
     c->vertex_array.compiled = c->vertex_array.enabled;
     c->color_array.compiled = c->color_array.enabled;
-    for (int u = 0; u < GLMT_MAX_TEX_UNITS; u++) c->unit[u].array.compiled = c->unit[u].array.enabled;
+    for (int u = 0; u < GLMT_STATE_TEX_UNITS; u++) c->unit[u].array.compiled = c->unit[u].array.enabled;
 }
 
 void glmt_glUnlockArraysEXT(void)
 {
     GLMT_CONTEXT();
+    GLMT_HASH(0.0);
     c->locked = false;
     c->copy_serial++;
     c->vertex_array.compiled = c->color_array.compiled = false;
-    for (int u = 0; u < GLMT_MAX_TEX_UNITS; u++) c->unit[u].array.compiled = false;
+    for (int u = 0; u < GLMT_STATE_TEX_UNITS; u++) c->unit[u].array.compiled = false;
 }
 
 void glmt_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)mode, (double)count, (double)type, (double)(uintptr_t)indices);
     uint32_t first, last;
 
     GLMT_TRACE_ARGS("mode %u, %d indices, %s", mode, count, c->locked ? "locked" : "not locked");
-    if (count <= 0 || !indices || c->in_begin) return;
+    /* (indices at address 0 are an offset into an element buffer, for the game that has buffer
+     * objects; for every other game they are nothing to draw, as before) */
+    if (count <= 0 || c->in_begin || (!indices && !glmt_has(GLMT_FEATURE_IDTECH4))) return;
     if (type != GL_UNSIGNED_INT && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_BYTE)
     {
         glmt_set_error(c, GL_INVALID_ENUM);
         return;
     }
+    if (glmt_has(GLMT_FEATURE_IDTECH4))
+        indices = glmt_idtech4_indices(c, indices, (size_t)count * (type == GL_UNSIGNED_INT ? 4 : type == GL_UNSIGNED_SHORT ? 2 : 1));
+    if (!indices) return;
     if (c->locked)
     {
         /* The application promised that the indices stay inside the lock. */
@@ -934,9 +1108,40 @@ void glmt_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *in
     draw_arrays(c, mode, first, last - first + 1, indices, type, (uint32_t)count);
 }
 
+/* Draws vertices [first, first + count) of the enabled arrays. For a game with buffer objects the
+ * arrays are first pointed at the buffers' memory, and put back afterwards. */
+static void draw_arrays(struct glmt_context *c, GLenum mode, uint32_t first, uint32_t count, const void *indices,
+                        GLenum index_type, uint32_t index_count)
+{
+    if (!glmt_has(GLMT_FEATURE_IDTECH4))
+    {
+        draw_client_arrays(c, mode, first, count, indices, index_type, index_count);
+        return;
+    }
+    if (!count) return;
+    if (glmt_idtech4_arrays(c, true, first + count - 1))
+        draw_client_arrays(c, mode, first, count, indices, index_type, index_count);
+    glmt_idtech4_arrays(c, false, 0);
+}
+
+void glmt_draw_range(struct glmt_context *c, GLenum mode, uint32_t first, uint32_t last, GLsizei count, GLenum type,
+                     const void *indices)
+{
+    if (count <= 0 || c->in_begin || last < first) return;
+    if (type != GL_UNSIGNED_INT && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_BYTE)
+    {
+        glmt_set_error(c, GL_INVALID_ENUM);
+        return;
+    }
+    indices = glmt_idtech4_indices(c, indices, (size_t)count * (type == GL_UNSIGNED_INT ? 4 : type == GL_UNSIGNED_SHORT ? 2 : 1));
+    if (!indices) return;
+    draw_arrays(c, mode, first, last - first + 1, indices, type, (uint32_t)count);
+}
+
 void glmt_glDrawArrays(GLenum mode, GLint first, GLsizei count)
 {
     GLMT_CONTEXT();
+    GLMT_HASH((double)mode, (double)first, (double)count);
     GLMT_TRACE_ARGS("mode %u, first %d, count %d", mode, first, count);
     if (count <= 0 || first < 0 || c->in_begin) return;
     if (mode > GL_POLYGON)
@@ -999,6 +1204,10 @@ void glmt_glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum f
     }
     glmt_flush_packets(c);
     c->be->read_pixels(c->be, c->surface->be_surface, x, y, width, height, rgba);
+    /* (id Tech 4 only) The game's own screenshot reads the whole frame: the sign, from inside the
+     * game, that the player wants this moment looked at. The next frame's calls go to the log. */
+    if (glmt_has(GLMT_FEATURE_IDTECH4) && !x && !y && width == c->surface->width && height == c->surface->height)
+        glmt_trace_next_frame(c);
 
     row_bytes = ((size_t)row_pixels * comps + align - 1) / align * align;
     base = (uint8_t *)pixels + (size_t)c->pack_skip_rows * row_bytes + (size_t)c->pack_skip_pixels * comps;

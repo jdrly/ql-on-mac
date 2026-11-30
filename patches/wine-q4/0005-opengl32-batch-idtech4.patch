@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] opengl32: A batching table for id Tech 4, by the program's
+ name.
+
+For the programs WINE_GLMT_BATCH_IDTECH4 names (quake4.exe if it is not set) a batch may also
+carry the state calls an id Tech 4 renderer makes around every draw under vertex and fragment
+programs (buffer and program bindings, attribute pointers, stencil state) and the calls that
+read a parameter vector, a matrix or a color when they are made: their data is copied into the
+batch and the batched call points at the copy. Every other program that batches keeps the table
+it had, entry for entry.
+
+quake4.exe is on the built-in list of programs that batch, beside quakelive_steam.exe (the
+Mac driver's list of glmt's programs is the same): one engine serves both games.
+---
+ dlls/opengl32/unix_wgl.c | 66 ++++++++++++++++++++++------------
+ dlls/opengl32/wgl.c      | 92 +++++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 134 insertions(+), 24 deletions(-)
+
+diff --git a/dlls/opengl32/unix_wgl.c b/dlls/opengl32/unix_wgl.c
+index 7d982be25b0..fe669d700d0 100644
+--- a/dlls/opengl32/unix_wgl.c
++++ b/dlls/opengl32/unix_wgl.c
+@@ -1256,24 +1256,10 @@ NTSTATUS get_pixel_formats( void *args )
+ /* Whether this process batches: WINE_GLMT_BATCH=1 in the environment, and the program is glmt's
+    (Quake Live, or what WINE_GLMT_EXE names; WINE_GLMT=1 every program, =0 none), by the rule
+    of winemac.drv's macdrv_glmt_wanted. Other programs keep one unix call per OpenGL call. */
+-static BOOL gl_batch_wanted(void)
++/* Whether `name` (lower case, `len` long) is an item of the comma-separated `list`. */
++static BOOL gl_batch_listed( const char *list, const char *name, size_t len )
+ {
+-    const char *value = getenv( "WINE_GLMT_BATCH" ), *all = getenv( "WINE_GLMT" ), *list = getenv( "WINE_GLMT_EXE" );
+-    const WCHAR *appname, *p;
+-    char name[MAX_PATH];
+-    size_t len, i;
+-
+-    if (!value || strcmp( value, "1" )) return FALSE;
+-    if (all && !strcmp( all, "0" )) return FALSE;
+-    if (all && !strcmp( all, "1" )) return TRUE;
+-    if (!list || !*list) list = "quakelive_steam.exe";
+-
+-    appname = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
+-    for (p = appname; *p; p++) if (*p == '/' || *p == '\\') appname = p + 1;
+-    for (len = 0; appname[len] && len < sizeof(name) - 1; len++)
+-        name[len] = appname[len] < 0x80 ? (appname[len] >= 'A' && appname[len] <= 'Z' ? appname[len] + 32 : (char)appname[len]) : '?';
+-    name[len] = 0;
+-    if (!len) return FALSE;
++    size_t i;
+ 
+     while (*list)
+     {
+@@ -1295,6 +1281,44 @@ static BOOL gl_batch_wanted(void)
+     return FALSE;
+ }
+ 
++/* 0: this process does not batch; 1: with the table of Quake Live's calls; 2: with the table
++   for id Tech 4, which is for the programs WINE_GLMT_BATCH_IDTECH4 names (quake4.exe if it is
++   not set) and for no other, so that what Quake Live batches stays what it was. */
++static UINT gl_batch_wanted(void)
++{
++    const char *value = getenv( "WINE_GLMT_BATCH" ), *all = getenv( "WINE_GLMT" ), *list = getenv( "WINE_GLMT_EXE" );
++    const char *idtech4 = getenv( "WINE_GLMT_BATCH_IDTECH4" );
++    const WCHAR *appname, *p;
++    char name[MAX_PATH];
++    size_t len;
++
++    if (!value || strcmp( value, "1" )) return 0;
++    if (all && !strcmp( all, "0" )) return 0;
++    /* (the programs that are glmt's without being named: the same list as the Mac driver's,
++       dlls/winemac.drv/glmt.c) */
++    if (!list || !*list) list = "quakelive_steam.exe,quake4.exe";
++    if (!idtech4) idtech4 = "quake4.exe";
++
++    appname = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
++    for (p = appname; *p; p++) if (*p == '/' || *p == '\\') appname = p + 1;
++    for (len = 0; appname[len] && len < sizeof(name) - 1; len++)
++        name[len] = appname[len] < 0x80 ? (appname[len] >= 'A' && appname[len] <= 'Z' ? appname[len] + 32 : (char)appname[len]) : '?';
++    name[len] = 0;
++    if (!len) return 0;
++
++    if (!(all && !strcmp( all, "1" )) && !gl_batch_listed( list, name, len )) return 0;
++    return gl_batch_listed( idtech4, name, len ) ? 2 : 1;
++}
++
++/* What a session's log says when a process batches (on stderr whatever WINEDEBUG says). */
++static void gl_batch_say( UINT table )
++{
++    if (table == 2)
++        fprintf( stderr, "opengl32: this process hands its OpenGL calls over in batches (WINE_GLMT_BATCH), with the table for id Tech 4\n" );
++    else if (table)
++        fprintf( stderr, "opengl32: this process hands its OpenGL calls over in batches (WINE_GLMT_BATCH)\n" );
++}
++
+ /* Runs the entries of a batch in order through `funcs`, the table the calls would have come
+    through one by one. An entry that is not a plain OpenGL call ends the batch: the PE side puts
+    none there, and what follows it would be read at a wrong offset. */
+@@ -1319,9 +1343,7 @@ NTSTATUS gl_batch( void *args )
+ 
+     if (params->query)
+     {
+-        /* (on stderr whatever WINEDEBUG says: a session's log has to tell whether it was on) */
+-        if ((params->enabled = gl_batch_wanted()))
+-            fprintf( stderr, "opengl32: this process hands its OpenGL calls over in batches (WINE_GLMT_BATCH)\n" );
++        gl_batch_say( (params->enabled = gl_batch_wanted()) );
+         return STATUS_SUCCESS;
+     }
+     run_gl_batch( __wine_unix_call_funcs, params->buffer, params->used );
+@@ -2136,9 +2158,7 @@ NTSTATUS wow64_gl_batch( void *args )
+ 
+     if (params->query)
+     {
+-        /* (on stderr whatever WINEDEBUG says: a session's log has to tell whether it was on) */
+-        if ((params->enabled = gl_batch_wanted()))
+-            fprintf( stderr, "opengl32: this process hands its OpenGL calls over in batches (WINE_GLMT_BATCH)\n" );
++        gl_batch_say( (params->enabled = gl_batch_wanted()) );
+         return STATUS_SUCCESS;
+     }
+     run_gl_batch( __wine_unix_call_wow64_funcs, ULongToPtr( params->buffer ), params->used );
+diff --git a/dlls/opengl32/wgl.c b/dlls/opengl32/wgl.c
+index 4280646ca2c..94dd43a282e 100644
+--- a/dlls/opengl32/wgl.c
++++ b/dlls/opengl32/wgl.c
+@@ -20,7 +20,9 @@
+ 
+ #include <assert.h>
+ #include <stdarg.h>
++#include <stddef.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <math.h>
+ 
+ #include "ntstatus.h"
+@@ -3328,7 +3330,61 @@ static const unsigned char gl_batch_sizes[funcs_count] =
+     [unix_glTexEnvi] = sizeof(struct glTexEnvi_params),
+ };
+ 
++/* (quake-on-mac) The table for id Tech 4 (Quake 4): the calls above, and the ones its renderer
++   makes around every draw under vertex and fragment programs. Some of them read memory when
++   they are made (a parameter vector, a matrix, a color): `pointer` is where the params struct
++   holds that pointer and `bytes` how much it points at. Such a call's data is copied into the
++   batch behind its params, and the copy's address is what the batched params point at, so the
++   program may reuse its memory at once, as it does. Used for the programs the unix side names
++   (gl_batch_wanted); every other program that batches keeps the table above. */
++struct gl_batch_call
++{
++    unsigned char size;    /* of the params, 0: the call does not wait */
++    unsigned char pointer; /* offset of a pointer to data read at the call, if bytes */
++    unsigned char bytes;
++};
++
++#define GL_BATCH_PLAIN( func ) [unix_ ## func] = { sizeof(struct func ## _params), 0, 0 }
++#define GL_BATCH_DATA( func, field, count ) \
++    [unix_ ## func] = { sizeof(struct func ## _params), offsetof(struct func ## _params, field), count }
++
++static const struct gl_batch_call gl_batch_idtech4[funcs_count] =
++{
++    /* the calls of the table above */
++    GL_BATCH_PLAIN( glEnable ), GL_BATCH_PLAIN( glDisable ),
++    GL_BATCH_PLAIN( glEnableClientState ), GL_BATCH_PLAIN( glDisableClientState ),
++    GL_BATCH_PLAIN( glBindTexture ),
++    GL_BATCH_PLAIN( glActiveTexture ), GL_BATCH_PLAIN( glActiveTextureARB ),
++    GL_BATCH_PLAIN( glClientActiveTexture ), GL_BATCH_PLAIN( glClientActiveTextureARB ),
++    GL_BATCH_PLAIN( glTexCoordPointer ), GL_BATCH_PLAIN( glColorPointer ), GL_BATCH_PLAIN( glVertexPointer ),
++    GL_BATCH_PLAIN( glLockArraysEXT ), GL_BATCH_PLAIN( glUnlockArraysEXT ),
++    GL_BATCH_PLAIN( glScissor ), GL_BATCH_PLAIN( glViewport ),
++    GL_BATCH_PLAIN( glDepthMask ), GL_BATCH_PLAIN( glDepthFunc ), GL_BATCH_PLAIN( glDepthRange ),
++    GL_BATCH_PLAIN( glBlendFunc ), GL_BATCH_PLAIN( glAlphaFunc ), GL_BATCH_PLAIN( glCullFace ),
++    GL_BATCH_PLAIN( glPolygonOffset ), GL_BATCH_PLAIN( glColorMask ),
++    GL_BATCH_PLAIN( glMatrixMode ), GL_BATCH_PLAIN( glLoadIdentity ),
++    GL_BATCH_PLAIN( glShadeModel ), GL_BATCH_PLAIN( glPolygonMode ),
++    GL_BATCH_PLAIN( glColor4f ), GL_BATCH_PLAIN( glTexEnvf ), GL_BATCH_PLAIN( glTexEnvi ),
++    /* state an id Tech 4 renderer sets per surface and per light: a pointer these take is an
++       offset into a buffer object or is read at the draw, as with the array calls above */
++    GL_BATCH_PLAIN( glBindBufferARB ), GL_BATCH_PLAIN( glVertexAttribPointerARB ), GL_BATCH_PLAIN( glNormalPointer ),
++    GL_BATCH_PLAIN( glEnableVertexAttribArrayARB ), GL_BATCH_PLAIN( glDisableVertexAttribArrayARB ),
++    GL_BATCH_PLAIN( glBindProgramARB ),
++    GL_BATCH_PLAIN( glStencilOp ), GL_BATCH_PLAIN( glStencilFunc ), GL_BATCH_PLAIN( glStencilMask ),
++    /* (two-sided stencil: which face the stencil calls after it write) */
++    GL_BATCH_PLAIN( glActiveStencilFaceEXT ),
++    GL_BATCH_PLAIN( glColor3f ), GL_BATCH_PLAIN( glColor4ub ), GL_BATCH_PLAIN( glTexGenf ),
++    /* calls that read memory when they are made: copied */
++    GL_BATCH_DATA( glProgramEnvParameter4fvARB, params, 4 * sizeof(GLfloat) ),
++    GL_BATCH_DATA( glProgramLocalParameter4fvARB, params, 4 * sizeof(GLfloat) ),
++    GL_BATCH_DATA( glLoadMatrixf, m, 16 * sizeof(GLfloat) ),
++    GL_BATCH_DATA( glColor3fv, v, 3 * sizeof(GLfloat) ),
++    GL_BATCH_DATA( glColor4fv, v, 4 * sizeof(GLfloat) ),
++    GL_BATCH_DATA( glColor4ubv, v, 4 * sizeof(GLubyte) ),
++};
++
+ static BOOL gl_batching;
++static const struct gl_batch_call *gl_batch_calls; /* the program's own table, NULL: gl_batch_sizes */
+ static DWORD gl_batch_tls = TLS_OUT_OF_INDEXES;
+ 
+ static NTSTATUS flush_gl_batch( struct gl_batch *batch, unsigned int code, void *params )
+@@ -3358,7 +3414,40 @@ NTSTATUS gl_unix_call( unsigned int code, void *params )
+     }
+     if (batch->busy) return WINE_UNIX_CALL( code, params );
+ 
+-    if ((size = gl_batch_sizes[code]))
++    if (gl_batch_calls)
++    {
++        const struct gl_batch_call *call = &gl_batch_calls[code];
++
++        if ((size = call->size))
++        {
++            unsigned int i, words = (size + 3) / 4, padded = (size + 7) & ~7u, data = (call->bytes + 7) & ~7u;
++            unsigned int room = sizeof(struct gl_batch_entry) + padded + data;
++            struct gl_batch_entry *entry;
++            UINT *dst, *src = params;
++            const void *from = call->bytes ? *(const void **)((char *)params + call->pointer) : NULL;
++
++            /* (a NULL where data is expected: the call is made as the program made it) */
++            if (!call->bytes || from)
++            {
++                if (batch->used + room > GL_BATCH_BYTES) flush_gl_batch( batch, funcs_count, NULL );
++                entry = (struct gl_batch_entry *)(batch->data + batch->used);
++                entry->code = code;
++                entry->size = padded + data; /* (the unix side steps over the data with the params) */
++                dst = (UINT *)(entry + 1);
++                for (i = 0; i < words; i++) dst[i] = src[i];
++                if (call->bytes)
++                {
++                    char *copy = (char *)dst + padded;
++
++                    memcpy( copy, from, call->bytes );
++                    *(const void **)((char *)dst + call->pointer) = copy;
++                }
++                batch->used += room;
++                return STATUS_SUCCESS;
++            }
++        }
++    }
++    else if ((size = gl_batch_sizes[code]))
+     {
+         unsigned int i, words = (size + 3) / 4, room = sizeof(struct gl_batch_entry) + ((size + 7) & ~7u);
+         struct gl_batch_entry *entry;
+@@ -3391,6 +3480,7 @@ static void init_gl_batch(void)
+         return;
+     }
+     gl_batch_tls = index;
++    if (args.enabled == 2) gl_batch_calls = gl_batch_idtech4;
+     gl_batching = TRUE;
+ }
+ 
